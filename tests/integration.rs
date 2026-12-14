@@ -17,6 +17,9 @@ fn test_config(dir: &std::path::Path) -> Config {
         cookie_domain: Some("example.com".into()),
         session_ttl_secs: 3600,
         secure_cookies: Some(false),
+        sources: Vec::new(),
+        policies: Vec::new(),
+        audit_retention_days: 90,
     }
 }
 
@@ -393,4 +396,257 @@ fn safe_rd_redirect_targets() {
     );
     assert_eq!(web::safe_rd("https://app.example.com/", None), "/");
     assert_eq!(web::safe_rd("javascript:alert(1)", dom), "/");
+}
+
+#[tokio::test]
+async fn policy_requires_group_for_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.policies = vec![gatekeeper::config::Policy {
+        host: "private.example.com".into(),
+        groups: vec!["staff".into()],
+    }];
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "a@example.com")
+        .unwrap();
+    store.add_group("alice", "admins").unwrap();
+    let app = web::build_app(cfg, Arc::clone(&store)).unwrap();
+    let router = web::router(app);
+
+    let token = crypto::random_token().unwrap();
+    let token_hash = crypto::token_hash(&token);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(alice.id, &token_hash, gatekeeper::now(), 3600)
+        .unwrap();
+    let cookie = format!("gk_session={}", crypto::hex(&token));
+    let base_headers = [
+        ("cookie", cookie.as_str()),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-method", "GET"),
+    ];
+
+    // No policy for this host: any authenticated user passes.
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "open.example.com"),
+            ("cookie", cookie.as_str()),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-method", "GET"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Restricted host without the group: denied, port ignored.
+    for host in ["private.example.com", "private.example.com:8443"] {
+        let headers = [
+            base_headers[0],
+            ("x-forwarded-host", host),
+            base_headers[1],
+            base_headers[2],
+        ];
+        let resp = send(&router, "GET", "/api/verify", &headers, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "host={host}");
+    }
+}
+
+/// Minimal canned OpenID Provider: discovery, token and userinfo endpoints.
+async fn mock_idp() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task_base = base.clone();
+    tokio::spawn(async move {
+        let base = task_base;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let mut got: Vec<u8> = Vec::new();
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            // Drain the request body (POST /token) so the client never sees a
+            // connection reset before our response.
+            let head_end = got
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .unwrap_or(got.len());
+            let head = String::from_utf8_lossy(&got[..head_end]).to_lowercase();
+            let content_length: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().ok())
+                })
+                .flatten()
+                .unwrap_or(0);
+            let mut body_len = got.len() - head_end;
+            while body_len < content_length {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body_len += n;
+            }
+            let first_line = String::from_utf8_lossy(&got[..head_end.min(got.len())]);
+            let path = first_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            let resp_body = if path.starts_with("/.well-known") {
+                format!(
+                    "{{\"authorization_endpoint\":\"{base}/auth\",\"token_endpoint\":\"{base}/token\",\"userinfo_endpoint\":\"{base}/userinfo\"}}"
+                )
+            } else if path.starts_with("/token") {
+                "{\"access_token\":\"at-1\",\"token_type\":\"Bearer\"}".to_string()
+            } else if path.starts_with("/userinfo") {
+                "{\"sub\":\"sub-42\",\"email\":\"carol@example.com\",\"name\":\"Carol Idp\"}"
+                    .to_string()
+            } else {
+                "{}".to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn oauth_oidc_login_flow() {
+    let base = mock_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.sources = vec![gatekeeper::config::OAuthSource {
+        id: "testidp".into(),
+        label: "Test IdP".into(),
+        kind: "oidc".into(),
+        discovery_url: Some(base.clone()),
+        client_id: "cid".into(),
+        client_secret_env: "GK_TEST_IDP_SECRET".into(),
+        scopes: None,
+        auto_provision: Some(true),
+        default_groups: Some(vec!["idp-users".into()]),
+    }];
+    // Edition 2024 makes env mutation unsafe; tests are single-threaded here.
+    unsafe {
+        std::env::set_var("GK_TEST_IDP_SECRET", "shh");
+    }
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let app = web::build_app(cfg, Arc::clone(&store)).unwrap();
+    let router = web::router(app);
+
+    // The login page advertises the source.
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    assert!(body_string(resp).await.contains("/login/oauth/testidp"));
+
+    // Begin: redirect to the provider authorize URL with state + PKCE.
+    let resp = send(&router, "GET", "/login/oauth/testidp?rd=%2Fafter", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let loc = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(loc.starts_with(&format!("{base}/auth?")), "loc={loc}");
+    assert!(loc.contains("code_challenge_method=S256"));
+    let state = loc
+        .split("state=")
+        .nth(1)
+        .map(|s| s.split('&').next().unwrap_or(""))
+        .unwrap_or("")
+        .to_string();
+    assert!(!state.is_empty());
+    let oauth_cookie = cookie_pair(set_cookie(&resp, "gk_oauth").unwrap());
+    assert!(oauth_cookie.starts_with("gk_oauth="));
+
+    // Callback with the code: auto-provisions carol@example.com.
+    let cb = format!("/login/oauth/testidp/callback?code=the-code&state={state}");
+    let cookie_header = oauth_cookie.as_str();
+    let resp = send(&router, "GET", &cb, &[("cookie", cookie_header)], "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "loc={:?}",
+        resp.headers().get(header::LOCATION)
+    );
+    assert_eq!(resp.headers().get(header::LOCATION).unwrap(), "/after");
+    let session = set_cookie(&resp, "gk_session").unwrap().to_string();
+    let token = session
+        .split(';')
+        .next()
+        .unwrap()
+        .trim_start_matches("gk_session=")
+        .to_string();
+
+    // The new session verifies, in the source's default group.
+    let cookie = format!("gk_session={token}");
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("cookie", cookie.as_str()),
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-method", "GET"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("remote-email").unwrap(),
+        "carol@example.com"
+    );
+    assert_eq!(resp.headers().get("remote-groups").unwrap(), "idp-users");
+    let users = store.list_users().unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].username, "carol");
+
+    // The upstream identity is linked, so a second login maps to the same user.
+    let resp = send(&router, "GET", "/login/oauth/testidp?rd=%2F", &[], "").await;
+    let loc2 = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let state2 = loc2
+        .split("state=")
+        .nth(1)
+        .map(|s| s.split('&').next().unwrap_or(""))
+        .unwrap_or("")
+        .to_string();
+    let oc2 = cookie_pair(set_cookie(&resp, "gk_oauth").unwrap());
+    let cb2 = format!("/login/oauth/testidp/callback?code=c2&state={state2}");
+    let resp = send(&router, "GET", &cb2, &[("cookie", oc2.as_str())], "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(store.list_users().unwrap().len(), 1);
 }

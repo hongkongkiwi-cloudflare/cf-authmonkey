@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Form, Query, State};
+use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -17,11 +17,13 @@ use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
 use crate::crypto;
+use crate::oauth;
 use crate::store::{SessionUser, Store, StoreError};
-use crate::templates::{HomeTpl, LoginTpl, LogoutTpl, SignedOutTpl};
+use crate::templates::{HomeTpl, LoginTpl, LogoutTpl, MessageTpl, SignedOutTpl};
 
 pub const CSRF_COOKIE: &str = "gk_csrf";
 const LOGIN_CSRF_TTL: Duration = Duration::from_secs(15 * 60);
+const OAUTH_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_LOGIN_BODY: usize = 16 * 1024;
 const MAX_PASSWORD_LEN: usize = 1024;
 /// Cap concurrent Argon2 runs: each burns ~19 MiB, and the box this runs on
@@ -37,6 +39,8 @@ pub struct App {
     /// reveal whether an account exists.
     pub dummy_hash: String,
     pub hash_permits: Arc<Semaphore>,
+    pub http: ureq::Agent,
+    pub discovery: oauth::Discovery,
 }
 
 pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
@@ -46,6 +50,11 @@ pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
         cfg,
         store,
         hash_permits: Arc::new(Semaphore::new(MAX_HASH_CONCURRENCY)),
+        http: ureq::AgentBuilder::new()
+            .timeout_read(Duration::from_secs(10))
+            .timeout_write(Duration::from_secs(10))
+            .build(),
+        discovery: oauth::Discovery::new(),
     })
 }
 
@@ -54,6 +63,8 @@ pub fn router(app: App) -> Router {
     Router::new()
         .route("/", get(root))
         .route("/login", get(login_get).post(login_post))
+        .route("/login/oauth/{id}", get(oauth_begin))
+        .route("/login/oauth/{id}/callback", get(oauth_callback))
         .route("/logout", get(logout_get).post(logout_post))
         .route("/api/verify", get(verify))
         .route("/healthz", get(healthz))
@@ -136,6 +147,12 @@ impl IntoResponse for AppError {
 impl From<StoreError> for AppError {
     fn from(e: StoreError) -> Self {
         Self(e.into())
+    }
+}
+
+impl From<tokio::task::JoinError> for AppError {
+    fn from(e: tokio::task::JoinError) -> Self {
+        Self(anyhow!("{e}"))
     }
 }
 
@@ -315,12 +332,23 @@ async fn login_get(
     }
     let csrf = crypto::hex(&crypto::random_token()?);
     let jar = jar.add(auth_cookie(&app.cfg, CSRF_COOKIE, &csrf, LOGIN_CSRF_TTL));
+    let sources: Vec<crate::templates::SourceLink> = app
+        .cfg
+        .sources
+        .iter()
+        .map(|s| crate::templates::SourceLink {
+            id: &s.id,
+            label: &s.label,
+        })
+        .collect();
     let body = page(
         LoginTpl {
             rd: &rd,
+            rd_enc: &percent_encode(&rd),
             csrf: &csrf,
             error: "",
             retry_secs: 0,
+            sources: &sources,
         },
         StatusCode::OK,
     )?;
@@ -364,12 +392,23 @@ async fn login_post(
     let now = crate::now();
 
     if let Some(wait) = app.store.throttle_check(&username, now)? {
+        let sources: Vec<crate::templates::SourceLink> = app
+            .cfg
+            .sources
+            .iter()
+            .map(|s| crate::templates::SourceLink {
+                id: &s.id,
+                label: &s.label,
+            })
+            .collect();
         let body = page(
             LoginTpl {
                 rd: &rd,
+                rd_enc: &percent_encode(&rd),
                 csrf: form.csrf.as_deref().unwrap_or(""),
                 error: "",
                 retry_secs: wait.max(1) as u64,
+                sources: &sources,
             },
             StatusCode::TOO_MANY_REQUESTS,
         )?;
@@ -392,6 +431,10 @@ async fn login_post(
             let id = user_id.expect("checked above");
             app.store.throttle_clear(&username)?;
             app.store.purge_expired_sessions(now)?;
+            if app.cfg.audit_retention_days > 0 {
+                app.store
+                    .prune_audit(now - (app.cfg.audit_retention_days * 86400) as i64)?;
+            }
             let token = crypto::random_token()?;
             let token_hash = crypto::token_hash(&token).to_vec();
             app.store
@@ -430,12 +473,23 @@ fn deny_login(
         .store
         .audit("login_failed", &username, &remote_ip(headers), detail);
     let csrf = form.csrf.clone().unwrap_or_default();
+    let sources: Vec<crate::templates::SourceLink> = app
+        .cfg
+        .sources
+        .iter()
+        .map(|s| crate::templates::SourceLink {
+            id: &s.id,
+            label: &s.label,
+        })
+        .collect();
     match page(
         LoginTpl {
             rd: &rd,
+            rd_enc: &percent_encode(&rd),
             csrf: &csrf,
             error: "Invalid username or password.",
             retry_secs: 0,
+            sources: &sources,
         },
         StatusCode::UNAUTHORIZED,
     ) {
@@ -462,6 +516,199 @@ async fn verify_bounded(app: &App, password: String, phc: &str) -> Verify {
     .await
     .unwrap_or(false);
     if ok { Verify::Pass } else { Verify::Fail }
+}
+
+// ---- external sign-in sources ----
+
+fn message_page(status: StatusCode, title: &'static str, message: String) -> Response {
+    match page(
+        MessageTpl {
+            title,
+            message: &message,
+        },
+        status,
+    ) {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn oauth_begin(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+    Query(q): Query<RdQuery>,
+) -> Result<Response, AppError> {
+    let rd = safe_rd(q.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
+    let Some(src) = app.cfg.source(&id).cloned() else {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Sign in",
+            "Unknown sign-in provider.".into(),
+        ));
+    };
+    if std::env::var_os(&src.client_secret_env).is_none() {
+        tracing::error!(source = %src.id, env = %src.client_secret_env, "OAuth source missing client secret");
+        return Ok(message_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign in",
+            "This sign-in provider is not configured on the server.".into(),
+        ));
+    }
+    let (url, state, verifier) = {
+        let app2 = Arc::clone(&app);
+        let s2 = src.clone();
+        tokio::task::spawn_blocking(move || {
+            let e = oauth::resolve(&app2.http, &app2.discovery, &s2)?;
+            let state = crypto::hex(&crypto::random_token()?);
+            let verifier = oauth::new_verifier()?;
+            let url = oauth::authorize_url(&app2.cfg, &s2, &e, &state, &verifier);
+            Ok::<_, anyhow::Error>((url, state, verifier))
+        })
+        .await
+        .map_err(AppError::from)??
+    };
+    let payload = oauth::encode_state_cookie(&id, &state, &verifier, &rd);
+    let jar = jar.add(auth_cookie(
+        &app.cfg,
+        oauth::OAUTH_COOKIE,
+        &payload,
+        OAUTH_STATE_TTL,
+    ));
+    Ok((jar, Redirect::to(url.as_str())).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+async fn oauth_callback(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+    Query(q): Query<CallbackQuery>,
+) -> Result<Response, AppError> {
+    let Some(raw) = jar.get(oauth::OAUTH_COOKIE).map(|c| c.value().to_owned()) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "Expired or missing sign-in attempt; start again.".into(),
+        ));
+    };
+    let Some((cookie_id, state, verifier, rd)) = oauth::decode_state_cookie(&raw) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "Corrupt sign-in attempt; start again.".into(),
+        ));
+    };
+    // The attempt cookie is single-use, whatever happens next.
+    let jar = jar.remove(unset_cookie(&app.cfg, oauth::OAUTH_COOKIE));
+    if cookie_id != id {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "Provider mismatch; start again.".into(),
+        ));
+    }
+    if let Some(err) = q.error {
+        let detail = q.error_description.unwrap_or_else(|| err.clone());
+        tracing::warn!(source = %id, error = %err, "upstream denied the sign-in");
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Sign in",
+            format!("The provider refused the sign-in: {detail}"),
+        ));
+    }
+    let (Some(code), Some(returned_state)) = (q.code, q.state) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "Missing code or state.".into(),
+        ));
+    };
+    if !bool::from(returned_state.as_bytes().ct_eq(state.as_bytes())) {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "State mismatch; start again.".into(),
+        ));
+    }
+    let Some(src) = app.cfg.source(&id).cloned() else {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Sign in",
+            "Unknown sign-in provider.".into(),
+        ));
+    };
+
+    let rd = safe_rd(&rd, app.cfg.cookie_domain());
+    let outcome = {
+        let app2 = Arc::clone(&app);
+        let s2 = src.clone();
+        tokio::task::spawn_blocking(move || {
+            let e = oauth::resolve(&app2.http, &app2.discovery, &s2)?;
+            let ident = oauth::exchange_and_identify(
+                &app2.cfg,
+                &app2.http,
+                &s2,
+                &e,
+                &code,
+                e.pkce.then_some(verifier.as_str()),
+            )?;
+            oauth::map_identity(&app2.store, &s2, &ident)
+        })
+        .await
+        .map_err(AppError::from)?
+    };
+
+    match outcome {
+        Ok(oauth::Mapped::User { user_id, username }) => {
+            let now = crate::now();
+            app.store.purge_expired_sessions(now)?;
+            if app.cfg.audit_retention_days > 0 {
+                app.store
+                    .prune_audit(now - (app.cfg.audit_retention_days * 86400) as i64)?;
+            }
+            let token = crypto::random_token()?;
+            let token_hash = crypto::token_hash(&token).to_vec();
+            app.store
+                .create_session(user_id, &token_hash, now, app.cfg.session_ttl_secs as i64)?;
+            app.store
+                .audit("login_oauth_success", &username, &src.id, "")?;
+            let jar = jar.add(auth_cookie(
+                &app.cfg,
+                app.cfg.cookie_name(),
+                &crypto::hex(&token),
+                app.cfg.session_ttl(),
+            ));
+            Ok((jar, Redirect::to(rd.as_str())).into_response())
+        }
+        Ok(oauth::Mapped::Denied(reason)) => {
+            app.store
+                .audit("login_oauth_failed", "", &src.id, &reason)?;
+            Ok(message_page(
+                StatusCode::FORBIDDEN,
+                "Sign in",
+                format!("Sign-in with {} was refused: {reason}.", src.label),
+            ))
+        }
+        Err(e) => {
+            tracing::error!(source = %src.id, error = %format!("{e:#}"), "OAuth sign-in failed");
+            let _ = app
+                .store
+                .audit("login_oauth_failed", "", &src.id, "upstream error");
+            Ok(message_page(
+                StatusCode::BAD_GATEWAY,
+                "Sign in",
+                "Sign-in with the provider failed; try again.".into(),
+            ))
+        }
+    }
 }
 
 async fn logout_get(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Response, AppError> {
@@ -523,6 +770,24 @@ async fn verify(
     let Some((user, token_hash)) = current_session(&app, &jar).await? else {
         return Ok(unauthenticated(&app.cfg, &headers, fwd_host));
     };
+    // Per-app policy: the host must be covered by a matching group.
+    if let Some(policy) = app.cfg.policy_for(fwd_host) {
+        let allowed = policy
+            .groups
+            .iter()
+            .any(|g| user.groups.iter().any(|ug| ug.eq_ignore_ascii_case(g)));
+        if !allowed {
+            tracing::info!(host = fwd_host, user = %user.username, "verify denied by policy");
+            let mut resp = (StatusCode::FORBIDDEN, "{\"error\":\"forbidden\"}").into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(resp);
+        }
+    }
     app.store.touch_session(&token_hash, crate::now())?;
     let groups = user.groups.join(",");
     let mut resp = (

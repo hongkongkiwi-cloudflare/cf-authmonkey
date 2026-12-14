@@ -49,6 +49,18 @@ CREATE TABLE audit (
 CREATE INDEX idx_audit_ts ON audit (ts);
 ";
 
+const SCHEMA_V2: &str = "
+CREATE TABLE IF NOT EXISTS linked_accounts (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    email TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    UNIQUE (source, subject)
+);
+";
+
 /// Open (creating and migrating if needed) the SQLite store with the
 /// pragmas we rely on: WAL for concurrent readers, foreign keys on.
 pub fn open(path: &Path) -> Result<Connection> {
@@ -92,6 +104,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version < 1 {
         conn.execute_batch(SCHEMA_V1).context("apply schema v1")?;
         conn.pragma_update(None, "user_version", 1i64)
+            .context("bump user_version")?;
+    }
+    if version < 2 {
+        conn.execute_batch(SCHEMA_V2)
+            .context("apply schema v2 (linked_accounts)")?;
+        conn.pragma_update(None, "user_version", 2i64)
             .context("bump user_version")?;
     }
     Ok(())

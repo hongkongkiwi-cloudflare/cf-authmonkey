@@ -143,6 +143,27 @@ impl Store {
         Ok(n > 0)
     }
 
+    pub fn find_user_by_id(&self, id: i64) -> Result<Option<UserAuth>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, username, password_hash, display_name, email, enabled
+                 FROM users WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(UserAuth {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        password_hash: r.get(2)?,
+                        display_name: r.get(3)?,
+                        email: r.get(4)?,
+                        enabled: r.get::<_, i64>(5)? != 0,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub fn set_enabled(&self, username: &str, enabled: bool) -> Result<bool, StoreError> {
         let n = self.conn().execute(
             "UPDATE users SET enabled = ?2, updated_at = ?3 WHERE username = ?1",
@@ -309,6 +330,73 @@ impl Store {
     pub fn purge_expired_sessions(&self, now: i64) -> Result<(), StoreError> {
         self.conn()
             .execute("DELETE FROM sessions WHERE expires_at < ?1", params![now])?;
+        Ok(())
+    }
+
+    // ---- external identity linking ----
+
+    pub fn linked_user_id(&self, source: &str, subject: &str) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT user_id FROM linked_accounts WHERE source = ?1 AND subject = ?2",
+                params![source, subject],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn link_identity(
+        &self,
+        source: &str,
+        subject: &str,
+        user_id: i64,
+        email: &str,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO linked_accounts (source, subject, user_id, email, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![source, subject, user_id, email, crate::now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn user_id_by_email(&self, email: &str) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM users WHERE lower(email) = lower(?1) AND enabled = 1",
+                params![email],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Local user created by an upstream login: `password_hash` stays empty,
+    /// which no password login can ever satisfy.
+    pub fn create_oauth_user(
+        &self,
+        username: &str,
+        display_name: &str,
+        email: &str,
+    ) -> Result<i64, StoreError> {
+        let now = crate::now();
+        let res = self.conn().query_row(
+            "INSERT INTO users (username, password_hash, display_name, email, created_at, updated_at)
+             VALUES (?1, '', ?2, ?3, ?4, ?4) RETURNING id",
+            params![username, display_name, email, now],
+            |r| r.get::<_, i64>(0),
+        );
+        match res {
+            Ok(id) => Ok(id),
+            Err(e) if is_unique_violation(&e) => Err(StoreError::UsernameTaken),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn prune_audit(&self, older_than_ts: i64) -> Result<(), StoreError> {
+        self.conn()
+            .execute("DELETE FROM audit WHERE ts < ?1", params![older_than_ts])?;
         Ok(())
     }
 

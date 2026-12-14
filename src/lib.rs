@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod oauth;
 pub mod store;
 pub mod templates;
 pub mod web;

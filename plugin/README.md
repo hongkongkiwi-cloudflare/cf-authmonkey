@@ -1,0 +1,45 @@
+# os-gatekeeper
+
+OPNsense plugin wrapping the [GateKeeper](../README.md) identity provider
+(Rust forward-auth SSO service with its own user database, Google/GitHub/OIDC
+login, per-app policies). Layout and packaging follow the
+`opnsense-os-*` house conventions (`Mk/plugins.mk`, `pkg create` via
+`scripts/build-pkg.sh`, catalog entry in `opnsense-packages`).
+
+## Build
+
+```sh
+# 1. the service binary (on FreeBSD, the box or a VM)
+sh ../scripts/build-freebsd.sh
+
+# 2. the plugin package (stages on macOS, creates .pkg on FreeBSD)
+GATEKEEPER_BIN=../target/release/gatekeeper sh scripts/build-pkg.sh
+# -> dist/os-gatekeeper-<version>.pkg
+```
+
+To place the plugin inside an OPNsense plugins repo checkout, copy this
+directory to `www/gatekeeper` (the root Makefile expects `../../Mk/plugins.mk`).
+
+## What the GUI provides
+
+- **Settings**: enable service, listen address, public URL, cookie domain,
+  session TTL, secure cookies, and an "Extra config (TOML)" textarea that is
+  appended verbatim to the generated config — that is where `[[sources]]`
+  (Google/GitHub/OIDC login) and `[[policies]]` (per-app group rules) go.
+- **Service**: start/stop/restart/status via configd.
+- **Users**: list, add (with groups), delete, password reset, enable/disable.
+  Passwords travel to configd through 0600 temp files, never argv or logs.
+
+Client secrets for OAuth sources are read from the environment; put them in
+`/etc/rc.conf.d/gatekeeper_secrets` (0600) on the box.
+
+## Deploy over SSH
+
+```sh
+sh scripts/build-pkg.sh            # or scp src/ to the box directly
+scp -r src/* root@192.168.30.1:/usr/local/
+ssh root@192.168.30.1 '/usr/local/etc/rc.d/configd restart'
+```
+
+Then install the built `.pkg` through Firmware → Plugins once the catalog
+repository is configured.

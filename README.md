@@ -117,6 +117,40 @@ Known gaps, deliberately out of milestone 1: per-app authorization policies
 (host → group rules), OIDC issuer, MFA/WebAuthn, audit pruning, password
 reset flows, admin web UI (the OPNsense plugin pages will cover it).
 
+## External login providers (Google, GitHub, any OIDC)
+
+Authentik-style "sources": each one is a button on the login page. Configure
+them in `[[sources]]` (see `deploy/gatekeeper.toml.example`); secrets come
+from the environment via `client_secret_env`, never from the TOML file.
+
+- `type = "google"` and `type = "github"` are presets (endpoints + scopes).
+- `type = "oidc"` works with **any** discovery-capable provider — Entra ID,
+  Okta, GitLab, Authentik, Pocket ID, Keycloak — the same mechanism Authentik
+  uses for its generic OAuth source.
+- Flow: authorization-code with PKCE (where supported; GitHub has no PKCE),
+  identity from the provider's user-info endpoint over the token obtained
+  directly from its token endpoint.
+- Mapping: linked subject first, then an existing enabled account by verified
+  e-mail, then (if `auto_provision`) a fresh local user in the source's
+  `default_groups` with an empty password hash (no password login possible).
+  The provider callback URL is
+  `{public_url}/login/oauth/<source-id>/callback`.
+- SAML is out of scope; SAML-only vendors need an OIDC-capable bridge.
+
+## Per-app access policy
+
+A `[[policies]]` entry binds a proxy host to the groups allowed through it:
+
+```toml
+[[policies]]
+host = "admin.example.com"
+groups = ["admins"]
+```
+
+Unlisted hosts only require a valid session. Port suffixes on
+`X-Forwarded-Host` are ignored; the check runs inside `verify`, so it holds
+for every request through Caddy.
+
 ## Tests and checks
 
 ```sh
@@ -130,11 +164,13 @@ verify → login → verify; recorded in the repo history message.
 
 ## OPNsense plugin
 
-Planned next step, modeled on the `www/caddy` plugin layout:
-`os-gatekeeper` with MVC pages (users, groups, settings), a configd template,
-an rc.d script, and pre-filled Caddy forward-auth wiring; later an
-`OPNsense\Auth\SSOProviders` class so VPN and captive portal can authenticate
-through this IdP. The Rust binary itself belongs in a FreeBSD port
-(`USES= cargo`) built outside the box; the plugin then depends on that port.
+`plugin/` contains the wrapper, modeled on the `hongkongkiwi/opnsense-os-*`
+house style (same layout as `opnsense-os-rustdesk-server`): MVC pages for
+service control, base settings and user management; a configd template that
+renders the base TOML plus the admin's extra config; an rc script running the
+service as an unprivileged `gatekeeper` user; and `scripts/build-pkg.sh`
+producing a `pkg create` package for the signed `opnsense-packages` catalog.
+See [plugin/README.md](plugin/README.md) and [deploy/README.md](deploy/README.md)
+for the manual path.
 
 Licensing: BSD-2-Clause, to match the upstream plugins repo rules.

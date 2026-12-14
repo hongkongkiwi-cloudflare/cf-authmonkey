@@ -1,0 +1,37 @@
+<model>
+    <mount>/OPNsense/GateKeeper/General</mount>
+    <description>GateKeeper identity provider settings</description>
+    <version>0.2.0</version>
+    <items>
+        <enabled type="BooleanField">
+            <default>0</default>
+            <Required>Y</Required>
+        </enabled>
+        <listen type="TextField">
+            <default>127.0.0.1:7272</default>
+            <Required>Y</Required>
+        </listen>
+        <public_url type="TextField">
+            <default>https://auth.lan.example.com</default>
+            <Required>Y</Required>
+        </public_url>
+        <cookie_domain type="TextField">
+            <default></default>
+            <Required>N</Required>
+        </cookie_domain>
+        <session_ttl type="IntegerField">
+            <default>43200</default>
+            <MinimumValue>300</MinimumValue>
+            <MaximumValue>31536000</MaximumValue>
+            <Required>Y</Required>
+        </session_ttl>
+        <secure_cookies type="BooleanField">
+            <default>1</default>
+            <Required>Y</Required>
+        </secure_cookies>
+        <custom_config type="TextField">
+            <default></default>
+            <Required>N</Required>
+        </custom_config>
+    </items>
+</model>

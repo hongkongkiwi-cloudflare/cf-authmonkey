@@ -23,6 +23,59 @@ pub struct Config {
     pub session_ttl_secs: u64,
     /// Send cookies with Secure; defaults to true when public_url is https.
     pub secure_cookies: Option<bool>,
+    /// External login providers (Authentik-style "sources"): Google, GitHub
+    /// or any OIDC discovery endpoint. Secrets come from the environment.
+    #[serde(default)]
+    pub sources: Vec<OAuthSource>,
+    /// Per-app access policy: which groups may pass verify for a host.
+    /// Hosts without a policy only require a valid session.
+    #[serde(default)]
+    pub policies: Vec<Policy>,
+    /// Audit rows older than this are pruned on login. 0 keeps forever.
+    #[serde(default = "default_audit_retention")]
+    pub audit_retention_days: u64,
+}
+
+fn is_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn default_audit_retention() -> u64 {
+    90
+}
+
+/// An external login provider ("source", in Authentik terminology).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthSource {
+    /// Slug used in URLs, e.g. `google`.
+    pub id: String,
+    /// Button label on the login page.
+    pub label: String,
+    /// `google`, `github`, or `oidc` (any discovery-capable provider).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Required for `kind = "oidc"`: the issuer discovery URL.
+    pub discovery_url: Option<String>,
+    pub client_id: String,
+    /// Environment variable holding the client secret; never the TOML file.
+    pub client_secret_env: String,
+    /// Override the preset scopes.
+    pub scopes: Option<Vec<String>>,
+    /// Create a local user on first successful upstream login (matched by
+    /// linked subject, then by verified e-mail). Default: false.
+    pub auto_provision: Option<bool>,
+    /// Groups granted to auto-provisioned users.
+    pub default_groups: Option<Vec<String>>,
+}
+
+/// Requests to `host` through the proxy require one of `groups`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Policy {
+    pub host: String,
+    pub groups: Vec<String>,
 }
 
 impl Default for Config {
@@ -34,6 +87,9 @@ impl Default for Config {
             cookie_domain: None,
             session_ttl_secs: 12 * 3600,
             secure_cookies: None,
+            sources: Vec::new(),
+            policies: Vec::new(),
+            audit_retention_days: default_audit_retention(),
         }
     }
 }
@@ -71,7 +127,51 @@ impl Config {
                 anyhow::bail!("cookie_domain must be a DNS domain like example.com");
             }
         }
+        let mut seen = std::collections::HashSet::new();
+        for s in &self.sources {
+            if !is_slug(&s.id) {
+                anyhow::bail!("source id must be 1-32 chars of [a-z0-9-]: {:?}", s.id);
+            }
+            if !seen.insert(s.id.clone()) {
+                anyhow::bail!("duplicate source id: {}", s.id);
+            }
+            if s.label.trim().is_empty() {
+                anyhow::bail!("source {} needs a label", s.id);
+            }
+            if !matches!(s.kind.as_str(), "google" | "github" | "oidc") {
+                anyhow::bail!("source {} type must be google, github or oidc", s.id);
+            }
+            if s.kind == "oidc"
+                && s.discovery_url
+                    .as_deref()
+                    .is_none_or(|u| !u.starts_with("https://"))
+            {
+                anyhow::bail!("source {} (oidc) needs an https discovery_url", s.id);
+            }
+            if s.client_id.trim().is_empty() || s.client_secret_env.trim().is_empty() {
+                anyhow::bail!("source {} needs client_id and client_secret_env", s.id);
+            }
+        }
+        for p in &self.policies {
+            let host = p.host.to_ascii_lowercase();
+            if host.is_empty() || !host.contains('.') {
+                anyhow::bail!("policy host must be a DNS name, got {:?}", p.host);
+            }
+            if p.groups.is_empty() {
+                anyhow::bail!("policy for {} needs at least one group", p.host);
+            }
+        }
         Ok(())
+    }
+
+    pub fn source(&self, id: &str) -> Option<&OAuthSource> {
+        self.sources.iter().find(|s| s.id == id)
+    }
+
+    /// Policy for a proxy host (port stripped, case-insensitive).
+    pub fn policy_for(&self, host: &str) -> Option<&Policy> {
+        let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+        self.policies.iter().find(|p| p.host == host)
     }
 
     /// Base URL without a trailing slash, for building login redirects.

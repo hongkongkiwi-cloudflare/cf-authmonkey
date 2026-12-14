@@ -1,0 +1,49 @@
+#!/bin/sh
+
+# PROVIDE: os_gatekeeper
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=gatekeeper
+desc="Gatekeeper identity provider (forward-auth SSO)"
+rcvar=gatekeeper_enable
+
+load_rc_config $name
+
+: ${gatekeeper_enable:=NO}
+: ${gatekeeper_user:=gatekeeper}
+: ${gatekeeper_group:=gatekeeper}
+: ${gatekeeper_chdir:=/var/db/gatekeeper}
+: ${gatekeeper_config:=/usr/local/etc/gatekeeper/gatekeeper.toml}
+
+pidfile=/var/run/os_gatekeeper.pid
+command=/usr/sbin/daemon
+procname=/usr/local/bin/gatekeeper
+command_args="-S -T os_gatekeeper -p ${pidfile} /usr/bin/env HOME=${gatekeeper_chdir} ${procname} serve --config ${gatekeeper_config}"
+
+start_precmd=gatekeeper_precmd
+
+gatekeeper_precmd()
+{
+    if ! pw groupshow "${gatekeeper_group}" >/dev/null 2>&1; then
+        pw groupadd -n "${gatekeeper_group}"
+    fi
+    if ! pw usershow "${gatekeeper_user}" >/dev/null 2>&1; then
+        pw useradd -n "${gatekeeper_user}" -g "${gatekeeper_group}" \
+            -d "${gatekeeper_chdir}" -s /usr/sbin/nologin \
+            -c "Gatekeeper identity service"
+    fi
+    if [ ! -d "${gatekeeper_chdir}" ]; then
+        mkdir -p -m 700 "${gatekeeper_chdir}"
+    fi
+    chown -R "${gatekeeper_user}:${gatekeeper_group}" "${gatekeeper_chdir}"
+    [ -f "${pidfile}" ] || install -o "${gatekeeper_user}" -g "${gatekeeper_group}" /dev/null "${pidfile}"
+    [ -f "${gatekeeper_config}" ] || {
+        echo "gatekeeper: config missing: ${gatekeeper_config}" >&2
+        exit 1
+    }
+}
+
+run_rc_command "$1"

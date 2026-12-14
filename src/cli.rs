@@ -32,8 +32,9 @@ fn print_usage() {
 usage:
   gatekeeper serve [--config PATH]
   gatekeeper check [--config PATH]
-  gatekeeper user add <USERNAME> [--group NAME]... [--display NAME] [--email ADDR] [--config PATH]
-  gatekeeper user passwd <USERNAME> [--config PATH]
+  gatekeeper user add <USERNAME> [--group NAME]... [--display NAME] [--email ADDR] [--password-file PATH] [--config PATH]
+  gatekeeper user passwd <USERNAME> [--password-file PATH] [--config PATH]
+  gatekeeper user enable <USERNAME> on|off [--config PATH]
   gatekeeper user rm <USERNAME> --yes [--config PATH]
   gatekeeper user list [--json] [--config PATH]
 
@@ -73,8 +74,22 @@ fn config_from(args: &[String]) -> Result<Config> {
     Config::load(path.as_deref())
 }
 
-/// Read one line from stdin. Refuses a TTY, where the password would echo.
-fn read_password(what: &str) -> Result<String> {
+/// Read one line: from `--password-file` when given (the OPNsense plugin
+/// passes a 0600 temp file), else from stdin. Refuses a TTY, where the
+/// password would echo.
+fn read_password(what: &str, password_file: Option<&str>) -> Result<String> {
+    if let Some(path) = password_file {
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("read password file {path}"))?;
+        let pw = raw.trim_end_matches(['\r', '\n']);
+        if pw.len() < 8 {
+            bail!("{what} must be at least 8 characters");
+        }
+        if pw.len() > 1024 {
+            bail!("{what} must be at most 1024 characters");
+        }
+        return Ok(pw.to_string());
+    }
     if std::io::stdin().is_terminal() {
         bail!(
             "refusing to read the {what} from the terminal (it would echo); pipe it in, e.g.:\n  \
@@ -135,12 +150,37 @@ fn cmd_user(args: &[String]) -> Result<i32> {
         Some("add") => user_add(&args[1..]),
         Some("passwd") => user_passwd(&args[1..]),
         Some("rm") => user_rm(&args[1..]),
+        Some("enable") => user_enable(&args[1..]),
         Some("list") => user_list(&args[1..]),
         _ => {
             print_usage();
             Ok(2)
         }
     }
+}
+
+fn user_enable(args: &[String]) -> Result<i32> {
+    let mut rest = args.iter().filter(|a| !a.starts_with("--"));
+    let (Some(username), Some(state)) = (rest.next(), rest.next()) else {
+        bail!("usage: gatekeeper user enable <USERNAME> on|off [--config PATH]");
+    };
+    let username = normalize_username(username)?;
+    let enabled = match state.to_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => true,
+        "off" | "0" | "false" | "no" => false,
+        other => bail!("state must be on or off, got {other}"),
+    };
+    let cfg = config_from(args)?;
+    let store = Store::open(&cfg.database)?;
+    if !store.set_enabled(&username, enabled)? {
+        bail!("no such user: {username}");
+    }
+    println!(
+        "{} {}",
+        if enabled { "enabled" } else { "disabled" },
+        username
+    );
+    Ok(0)
 }
 
 fn user_add(args: &[String]) -> Result<i32> {
@@ -151,7 +191,7 @@ fn user_add(args: &[String]) -> Result<i32> {
     };
     let username = normalize_username(raw)?;
     let cfg = config_from(args)?;
-    let password = read_password("password")?;
+    let password = read_password("password", flag(args, "--password-file").as_deref())?;
     let hash = crypto::hash_password(password.as_bytes()).context("hash password")?;
     let store = Store::open(&cfg.database)?;
     match store.create_user(
@@ -177,7 +217,7 @@ fn user_passwd(args: &[String]) -> Result<i32> {
     };
     let username = normalize_username(raw)?;
     let cfg = config_from(args)?;
-    let password = read_password("new password")?;
+    let password = read_password("new password", flag(args, "--password-file").as_deref())?;
     let hash = crypto::hash_password(password.as_bytes()).context("hash password")?;
     let store = Store::open(&cfg.database)?;
     if !store.set_password(&username, &hash)? {

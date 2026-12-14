@@ -17,4 +17,10 @@
   <input id="password" type="password" name="password" autocomplete="current-password" required>
   <button type="submit">Sign in</button>
 </form>
+{% if !sources.is_empty() %}
+<p class="or">— or sign in with —</p>
+{% for s in sources %}
+<a class="oauth" href="/login/oauth/{{ s.id }}?rd={{ rd_enc }}">{{ s.label }}</a>
+{% endfor %}
+{% endif %}
 {% endblock %}

@@ -3,3 +3,6 @@
 *.db-shm
 *.db-wal
 gatekeeper.toml
+
+plugin/dist/
+dist/

@@ -1,0 +1,55 @@
+# Gatekeeper identity service — example configuration.
+# Install to /usr/local/etc/gatekeeper/gatekeeper.toml (the plugin generates
+# the base of this file; anything under `Extra config` lands at the bottom).
+# Environment variables override every key: GATEKEEPER_LISTEN,
+# GATEKEEPER_DATABASE, GATEKEEPER_PUBLIC_URL, ...
+
+listen = "127.0.0.1:7272"
+database = "/var/db/gatekeeper/gatekeeper.db"
+# The public base URL of the login portal. All apps behind the gate must be
+# subdomains of cookie_domain, or sessions will not reach them.
+public_url = "https://auth.example.com"
+cookie_domain = "example.com"
+session_ttl_secs = 43200
+audit_retention_days = 90
+
+# ---- External login providers (like Authentik "sources") ------------------
+# Secrets are read from the environment (see deploy/README.md for rc.conf.d).
+#
+#[[sources]]
+#id = "google"
+#label = "Sign in with Google"
+#type = "google"
+#client_id = "1234-apps.googleusercontent.com"
+#client_secret_env = "GATEKEEPER_GOOGLE_SECRET"
+#auto_provision = true
+#default_groups = ["google-users"]
+#
+#[[sources]]
+#id = "github"
+#label = "Sign in with GitHub"
+#type = "github"
+#client_id = "Iv1.xxxx"
+#client_secret_env = "GATEKEEPER_GITHUB_SECRET"
+#auto_provision = true
+#default_groups = ["github-users"]
+#
+## Any OIDC provider (Entra ID, Okta, GitLab, Authentik, Pocket ID, ...)
+## works through discovery:
+#[[sources]]
+#id = "idp"
+#label = "Sign in with company SSO"
+#type = "oidc"
+#discovery_url = "https://idp.example.com/realms/main"
+#client_id = "gatekeeper"
+#client_secret_env = "GATEKEEPER_IDP_SECRET"
+#scopes = ["openid", "email", "profile"]
+#auto_provision = false            # false = only pre-existing e-mail matches
+
+# ---- Per-app access policy -------------------------------------------------
+# A host listed here needs one of the groups; unlisted hosts only need a
+# valid session.
+#
+#[[policies]]
+#host = "admin.example.com"
+#groups = ["admins"]
