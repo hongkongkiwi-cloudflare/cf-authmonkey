@@ -92,7 +92,7 @@ File (`--config PATH`, default `./authmonkey.toml`), overridden by
 
 Structured sections (`[[sources]]`, `[[policies]]`, `[[clients]]`, `[smtp]`)
 are configured in TOML; see
-[`deploy/gatekeeper.toml.example`](deploy/gatekeeper.toml.example).
+[`deploy/authmonkey.toml.example`](deploy/authmonkey.toml.example).
 
 ## Forward-auth contract
 
@@ -149,7 +149,7 @@ reset passwords via the CLI or the OPNsense plugin GUI).
 
 Authentik-style "sources": each one is a button on the login page. Configure
 them in `[[sources]]` (see
-[`deploy/gatekeeper.toml.example`](deploy/gatekeeper.toml.example)); secrets
+[`deploy/authmonkey.toml.example`](deploy/authmonkey.toml.example)); secrets
 come from the environment via `client_secret_env`, never from the TOML file.
 
 - `type = "google"` and `type = "github"` are presets (endpoints + scopes).
