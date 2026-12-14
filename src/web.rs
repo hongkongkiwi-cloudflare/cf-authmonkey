@@ -47,9 +47,14 @@ pub struct App {
     pub discovery: oauth::Discovery,
     /// Per-process key sealing stateless pending-TOTP login tokens.
     pub pending_key: Vec<u8>,
+    /// WebAuthn relying party; None unless passkeys are enabled.
+    pub wa: Option<webauthn_rs::prelude::Webauthn>,
+    /// In-flight passkey ceremonies, keyed by a random token.
+    pub wa_states: crate::passkey::WaStates,
 }
 
 pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
+    let webauthn = crate::passkey::build_webauthn(&cfg)?;
     let dummy = crypto::random_token()?;
     let app = App {
         dummy_hash: crypto::hash_password(&dummy)?,
@@ -62,6 +67,8 @@ pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
             .build(),
         discovery: oauth::Discovery::new(),
         pending_key: crypto::random_token()?.to_vec(),
+        wa: webauthn,
+        wa_states: std::sync::Mutex::new(std::collections::HashMap::new()),
     };
     crate::issuer::sync_config_clients(&app.cfg, &app.store);
     Ok(app)
@@ -85,6 +92,27 @@ pub fn router(app: App) -> Router {
         )
         .route("/token", post(crate::issuer::token))
         .route("/.well-known/jwks.json", get(crate::issuer::jwks))
+        .route("/account/passkeys", get(crate::passkey::passkeys_page))
+        .route(
+            "/account/passkeys/start",
+            post(crate::passkey::register_start),
+        )
+        .route(
+            "/account/passkeys/finish",
+            post(crate::passkey::register_finish),
+        )
+        .route(
+            "/account/passkeys/delete",
+            post(crate::passkey::passkey_delete),
+        )
+        .route("/login/passkey", get(crate::passkey::passkey_login_page))
+        .route("/login/passkey/start", post(crate::passkey::login_start))
+        .route("/login/passkey/finish", post(crate::passkey::login_finish))
+        .route(
+            "/login/otp",
+            get(crate::selfservice::otp_page).post(crate::selfservice::otp_request),
+        )
+        .route("/login/otp/verify", post(crate::selfservice::otp_verify))
         .route("/introspect", post(crate::issuer::introspect))
         .route("/revoke", post(crate::issuer::revoke))
         .route("/register", post(crate::issuer::register))
@@ -417,6 +445,8 @@ async fn login_get(
             retry_secs: 0,
             sources: &sources,
             magic_enabled: app.cfg.magic_enabled(),
+            passkey_enabled: app.cfg.passkeys_enabled(),
+            otp_enabled: app.cfg.email_otp_enabled(),
         },
         StatusCode::OK,
     )?;
@@ -478,6 +508,8 @@ async fn login_post(
                 retry_secs: wait.max(1) as u64,
                 sources: &sources,
                 magic_enabled: app.cfg.magic_enabled(),
+                passkey_enabled: app.cfg.passkeys_enabled(),
+                otp_enabled: app.cfg.email_otp_enabled(),
             },
             StatusCode::TOO_MANY_REQUESTS,
         )?;
@@ -589,6 +621,8 @@ fn deny_login(
             retry_secs: 0,
             sources: &sources,
             magic_enabled: app.cfg.magic_enabled(),
+            passkey_enabled: app.cfg.passkeys_enabled(),
+            otp_enabled: app.cfg.email_otp_enabled(),
         },
         StatusCode::UNAUTHORIZED,
     ) {

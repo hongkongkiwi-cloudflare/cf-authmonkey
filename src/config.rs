@@ -45,6 +45,10 @@ pub struct Config {
     /// RFC 7591 dynamic client registration, needed by MCP clients that
     /// self-register. Default true.
     pub dynamic_registration: Option<bool>,
+    /// WebAuthn/passkey sign-in. Needs cookie_domain (the RP id).
+    pub passkeys: Option<bool>,
+    /// Offer "email me a 6-digit code" sign-in (needs a working smtp relay).
+    pub email_otp: Option<bool>,
 }
 
 fn is_slug(s: &str) -> bool {
@@ -137,6 +141,8 @@ impl Default for Config {
             smtp: None,
             magic_links: None,
             dynamic_registration: None,
+            passkeys: None,
+            email_otp: None,
         }
     }
 }
@@ -258,6 +264,18 @@ impl Config {
 
     pub fn magic_enabled(&self) -> bool {
         self.magic_links.unwrap_or(false)
+            && self
+                .smtp
+                .as_ref()
+                .is_some_and(|s| s.mode.as_deref() != Some("none"))
+    }
+
+    pub fn passkeys_enabled(&self) -> bool {
+        self.passkeys.unwrap_or(false) && self.cookie_domain.is_some()
+    }
+
+    pub fn email_otp_enabled(&self) -> bool {
+        self.email_otp.unwrap_or(false)
             && self
                 .smtp
                 .as_ref()

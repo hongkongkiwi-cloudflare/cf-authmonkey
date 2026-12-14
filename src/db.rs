@@ -203,5 +203,31 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", 5i64)
             .context("bump user_version")?;
     }
+    if version < 6 {
+        conn.execute_batch(SCHEMA_V6)
+            .context("apply schema v6 (passkeys, email otp)")?;
+        conn.pragma_update(None, "user_version", 6i64)
+            .context("bump user_version")?;
+    }
     Ok(())
 }
+
+const SCHEMA_V6: &str = "
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    passkey_json TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user_id);
+CREATE TABLE IF NOT EXISTS email_otps (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    code_hash TEXT NOT NULL,
+    rd TEXT NOT NULL DEFAULT '/',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+";

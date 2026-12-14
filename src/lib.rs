@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod db;
 pub mod issuer;
 pub mod oauth;
+pub mod passkey;
 pub mod selfservice;
 pub mod smtp;
 pub mod store;

@@ -45,6 +45,8 @@ pub struct LoginTpl<'a> {
     pub retry_secs: u64,
     pub sources: &'a [SourceLink<'a>],
     pub magic_enabled: bool,
+    pub passkey_enabled: bool,
+    pub otp_enabled: bool,
 }
 
 #[derive(Template)]
@@ -125,4 +127,40 @@ pub struct TotpSetupTpl<'a> {
     pub secret: &'a str,
     pub uri: &'a str,
     pub csrf: &'a str,
+}
+
+/// Passkey management page (list + register + delete).
+#[derive(Template)]
+#[template(path = "passkeys.html")]
+pub struct PasskeysTpl<'a> {
+    pub username: &'a str,
+    pub creds: &'a [(String, String)],
+    pub csrf: &'a str,
+}
+
+/// Passkey sign-in page (JS runs the ceremony).
+#[derive(Template)]
+#[template(path = "passkey_login.html")]
+pub struct PasskeyLoginTpl<'a> {
+    pub rd: &'a str,
+}
+
+/// "Email me a code" request page.
+#[derive(Template)]
+#[template(path = "otp_request.html")]
+pub struct OtpRequestTpl<'a> {
+    pub csrf: &'a str,
+    pub rd: &'a str,
+    pub rd_enc: &'a str,
+    pub error: &'a str,
+}
+
+/// 6-digit code entry page after an OTP email was sent.
+#[derive(Template)]
+#[template(path = "otp_verify.html")]
+pub struct OtpVerifyTpl<'a> {
+    pub token: &'a str,
+    pub csrf: &'a str,
+    pub rd: &'a str,
+    pub error: &'a str,
 }

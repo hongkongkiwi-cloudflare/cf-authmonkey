@@ -26,4 +26,10 @@
 {% if magic_enabled %}
 <a class="oauth" href="/login/magic?rd={{ rd_enc }}">Email me a sign-in link</a>
 {% endif %}
+{% if passkey_enabled %}
+<a class="oauth" href="/login/passkey?rd={{ rd_enc }}">Sign in with a passkey</a>
+{% endif %}
+{% if otp_enabled %}
+<a class="oauth" href="/login/otp?rd={{ rd_enc }}">Email me a 6-digit code</a>
+{% endif %}
 {% endblock %}

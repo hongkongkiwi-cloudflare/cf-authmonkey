@@ -12,7 +12,9 @@ use subtle::ConstantTimeEq;
 
 use crate::crypto;
 use crate::smtp;
-use crate::templates::{AccountTpl, AppView, LinkView, MagicTpl, SessView};
+use crate::templates::{
+    AccountTpl, AppView, LinkView, MagicTpl, OtpRequestTpl, OtpVerifyTpl, SessView,
+};
 use crate::web::{
     App, AppError, auth_cookie, current_session, message_page, page, percent_encode, safe_rd,
 };
@@ -37,14 +39,14 @@ fn fmt_age(now: i64, then: i64) -> String {
     }
 }
 
-async fn session_user(
+pub(crate) async fn session_user(
     app: &App,
     jar: &CookieJar,
 ) -> Result<Option<(crate::store::SessionUser, Vec<u8>)>, AppError> {
     current_session(app, jar).await
 }
 
-async fn require_session(
+pub(crate) async fn require_session(
     app: &Arc<App>,
     jar: &CookieJar,
 ) -> Result<(crate::store::SessionUser, Vec<u8>), Response> {
@@ -111,7 +113,7 @@ pub async fn account(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Resp
     )
 }
 
-async fn check_csrf(
+pub(crate) async fn check_csrf(
     app: &App,
     token_hash: &[u8],
     form_csrf: Option<&str>,
@@ -595,5 +597,295 @@ pub async fn magic_redeem(
         app.cfg.session_ttl(),
     ));
     let rd = safe_rd(&rd, app.cfg.cookie_domain());
+    Ok((jar, Redirect::to(rd.as_str()).into_response()).into_response())
+}
+
+// ---- email OTP sign-in (the lighter sibling of magic links) ----
+
+const OTP_TTL_SECS: i64 = 600;
+const OTP_MAX_ATTEMPTS: i64 = 5;
+const OTP_PER_HOUR: i64 = 3;
+
+#[derive(Deserialize)]
+pub struct OtpRequestForm {
+    pub email: Option<String>,
+    pub rd: Option<String>,
+    pub csrf: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct OtpVerifyForm {
+    pub token: Option<String>,
+    pub code: Option<String>,
+    pub rd: Option<String>,
+    pub csrf: Option<String>,
+}
+
+/// GET /login/otp — ask for username/email.
+pub async fn otp_page(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Query(q): Query<crate::web::RdQuery>,
+) -> Result<Response, AppError> {
+    if !app.cfg.email_otp_enabled() {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Sign in",
+            "Email code sign-in is not enabled on this instance.".into(),
+        ));
+    }
+    let rd = safe_rd(q.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
+    let csrf = crypto::hex(&crypto::random_token()?);
+    let jar = jar.add(auth_cookie(
+        &app.cfg,
+        crate::web::CSRF_COOKIE,
+        &csrf,
+        crate::web::LOGIN_CSRF_TTL,
+    ));
+    let rd_enc = percent_encode(&rd);
+    Ok((
+        jar,
+        page(
+            OtpRequestTpl {
+                csrf: &csrf,
+                rd: &rd,
+                rd_enc: &rd_enc,
+                error: "",
+            },
+            StatusCode::OK,
+        )?,
+    )
+        .into_response())
+}
+
+fn csrf_from_cookie(jar: &CookieJar, form: Option<&str>) -> bool {
+    match (
+        jar.get(crate::web::CSRF_COOKIE)
+            .map(|c| c.value().to_owned()),
+        form,
+    ) {
+        (Some(a), Some(b)) => bool::from(a.as_bytes().ct_eq(b.as_bytes())),
+        _ => false,
+    }
+}
+
+/// POST /login/otp — send the 6-digit code to the user's email address.
+pub async fn otp_request(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<OtpRequestForm>,
+) -> Result<Response, AppError> {
+    let cookie_csrf = jar
+        .get(crate::web::CSRF_COOKIE)
+        .map(|c| c.value().to_owned());
+    let ok = match (cookie_csrf.as_deref(), f.csrf.as_deref()) {
+        (Some(a), Some(b)) => ct_eq_str(b, a),
+        _ => false,
+    };
+    if !ok {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "Missing or invalid CSRF token.".into(),
+        ));
+    }
+    if !app.cfg.email_otp_enabled() {
+        return Ok(message_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign in",
+            "Email code sign-in is not enabled on this server.".into(),
+        ));
+    }
+    let identifier = f.email.unwrap_or_default().trim().to_lowercase();
+    if identifier.is_empty() || identifier.len() > 254 {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "Enter a valid username or email address.".into(),
+        ));
+    }
+    let rd = safe_rd(f.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
+    // Accept either the username or the account email; the user must exist.
+    let user = if identifier.contains('@') {
+        app.store
+            .user_id_by_email(&identifier)?
+            .and_then(|id| app.store.find_user_by_id(id).ok().flatten())
+    } else {
+        app.store.find_user(&identifier).ok().flatten()
+    };
+    let Some(user) = user.filter(|u| u.enabled && !u.email.is_empty()) else {
+        // Same answer regardless, so this endpoint cannot enumerate accounts.
+        return Ok(message_page(
+            StatusCode::OK,
+            "Check your inbox",
+            "If that account has an email address, a 6-digit code is on its way.".into(),
+        ));
+    };
+    let now = crate::now();
+    app.store.purge_email_otps(now)?;
+    if app.store.count_email_otps(user.id, now - 3600)? >= OTP_PER_HOUR {
+        return Ok(message_page(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Sign in",
+            "Too many sign-in codes requested for this account. Try again later.".into(),
+        ));
+    }
+    let token = crypto::hex(&crypto::random_token()?);
+    let token_hash = crypto::hex(&crypto::token_hash(token.as_bytes()));
+    let rnd = crypto::random_token()?;
+    let code = format!(
+        "{:06}",
+        (u32::from(rnd[0]) << 24
+            | u32::from(rnd[1]) << 16
+            | u32::from(rnd[2]) << 8
+            | u32::from(rnd[3]))
+            % 1_000_000
+    );
+    let code_hash = crypto::hex(&crypto::token_hash(code.as_bytes()));
+    app.store
+        .put_email_otp(&token_hash, user.id, &code_hash, &rd, OTP_TTL_SECS)?;
+    let body = format!(
+        "Your AuthMonkey sign-in code is {code}.\n\nIt is valid for {} minutes and can be used once. If you did not ask for it, ignore this email.\n",
+        OTP_TTL_SECS / 60
+    );
+    let smtp_cfg = app.cfg.smtp.clone().expect("otp enabled implies smtp");
+    if smtp_cfg.dev_echo.unwrap_or(false) {
+        tracing::warn!(to = %user.email, "smtp.dev_echo is set: sign-in code written to the audit log instead of emailed");
+        app.store.audit(
+            "email_otp_sent",
+            &user.email,
+            "",
+            &format!("{token} {code}"),
+        )?;
+    } else {
+        let to = user.email.clone();
+        let sent = tokio::task::spawn_blocking(move || {
+            smtp::send(&smtp_cfg, &to, "Your AuthMonkey sign-in code", body)
+        })
+        .await
+        .map_err(AppError::from)?;
+        if let Err(e) = sent {
+            tracing::error!(to = %user.email, error = %format!("{e:#}"), "failed to send OTP code");
+            let _ = app
+                .store
+                .audit("email_otp_failed", &user.email, "", "smtp error");
+            return Ok(message_page(
+                StatusCode::BAD_GATEWAY,
+                "Sign in",
+                "The sign-in email could not be sent; try again later.".into(),
+            ));
+        }
+        let _ = app.store.audit("email_otp_sent", &user.email, "", "");
+    }
+    let csrf = cookie_csrf.unwrap_or_default();
+    page(
+        OtpVerifyTpl {
+            token: &token,
+            csrf: &csrf,
+            rd: &rd,
+            error: "",
+        },
+        StatusCode::OK,
+    )
+}
+
+/// POST /login/otp/verify — check the code, sign the user in.
+pub async fn otp_verify(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<OtpVerifyForm>,
+) -> Result<Response, AppError> {
+    let cookie_csrf = jar
+        .get(crate::web::CSRF_COOKIE)
+        .map(|c| c.value().to_owned());
+    let ok = match (cookie_csrf.as_deref(), f.csrf.as_deref()) {
+        (Some(a), Some(b)) => ct_eq_str(b, a),
+        _ => false,
+    };
+    if !ok {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "Missing or invalid CSRF token.".into(),
+        ));
+    }
+    let Some(token) = f.token.as_deref().filter(|t| !t.is_empty()) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "This sign-in attempt is invalid. Request a new code.".into(),
+        ));
+    };
+    let token_hash = crypto::hex(&crypto::token_hash(token.as_bytes()));
+    let rd_given = f.rd.unwrap_or_default();
+    let now = crate::now();
+    let Some((user_id, code_hash, rd)) = app.store.peek_email_otp(&token_hash, now)? else {
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Sign in",
+            "This sign-in code has expired. Request a new one.".into(),
+        ));
+    };
+    let code = f.code.unwrap_or_default();
+    let matches = code.len() == 6
+        && code.bytes().all(|b| b.is_ascii_digit())
+        && ct_eq_str(
+            &crypto::hex(&crypto::token_hash(code.as_bytes())),
+            &code_hash,
+        );
+    if !matches {
+        let attempts = app.store.bump_email_otp(&token_hash)?;
+        if attempts >= OTP_MAX_ATTEMPTS {
+            app.store.take_email_otp(&token_hash)?;
+            return Ok(message_page(
+                StatusCode::UNAUTHORIZED,
+                "Sign in",
+                "Too many wrong codes. Request a new one.".into(),
+            ));
+        }
+        let csrf = cookie_csrf.unwrap_or_default();
+        let rd = safe_rd(&rd_given, app.cfg.cookie_domain());
+        return page(
+            OtpVerifyTpl {
+                token,
+                csrf: &csrf,
+                rd: &rd,
+                error: "That code is not right; check the email and try again.",
+            },
+            StatusCode::UNAUTHORIZED,
+        );
+    }
+    app.store.take_email_otp(&token_hash)?;
+    let Some(user) = app.store.find_user_by_id(user_id)? else {
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Sign in",
+            "This account no longer exists.".into(),
+        ));
+    };
+    if !user.enabled {
+        return Ok(message_page(
+            StatusCode::FORBIDDEN,
+            "Sign in",
+            "This account is disabled.".into(),
+        ));
+    }
+    app.store.purge_expired_sessions(now)?;
+    let session = crypto::random_token()?;
+    let session_hash = crypto::token_hash(&session).to_vec();
+    app.store
+        .create_session(user_id, &session_hash, now, app.cfg.session_ttl_secs as i64)?;
+    app.store.audit("login_otp", &user.username, "", "")?;
+    let jar = jar.add(auth_cookie(
+        &app.cfg,
+        app.cfg.cookie_name(),
+        &crypto::hex(&session),
+        app.cfg.session_ttl(),
+    ));
+    let rd = if rd_given.is_empty() {
+        rd
+    } else {
+        safe_rd(&rd_given, app.cfg.cookie_domain())
+    };
     Ok((jar, Redirect::to(rd.as_str()).into_response()).into_response())
 }

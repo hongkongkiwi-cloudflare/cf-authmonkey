@@ -1197,3 +1197,183 @@ async fn login_accepts_email_as_identifier() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert!(set_cookie(&resp, "am_session").is_some());
 }
+
+#[tokio::test]
+async fn email_otp_login_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.email_otp = Some(true);
+    cfg.smtp = Some(authmonkey::config::SmtpConfig {
+        host: "localhost".into(),
+        port: 2525,
+        from: "auth@localhost".into(),
+        username: None,
+        password_env: None,
+        mode: Some("plain".into()),
+        dev_echo: Some(true),
+    });
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    // Request page mints a CSRF cookie.
+    let resp = send(&router, "GET", "/login/otp?rd=%2Faccount", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+
+    // Ask for a code by username.
+    let form = format!("email=alice&csrf={csrf}&rd=%2Faccount");
+    let resp = send(
+        &router,
+        "POST",
+        "/login/otp",
+        &[
+            ("cookie", csrf_cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // dev_echo wrote "token code" into the audit log instead of sending mail.
+    let (_, _, detail) = store.latest_audit("email_otp_sent").unwrap().unwrap();
+    let (token, code) = detail.split_once(' ').expect("token and code in dev echo");
+    let code = code.to_string();
+
+    // Wrong code bounces but keeps the attempt alive.
+    let headers = [
+        ("cookie", csrf_cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let resp = send(
+        &router,
+        "POST",
+        "/login/otp/verify",
+        &headers,
+        &format!("code=000000&token={token}&csrf={csrf}&rd=%2Faccount"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(set_cookie(&resp, "am_session").is_none());
+
+    // Right code signs in and redirects.
+    let resp = send(
+        &router,
+        "POST",
+        "/login/otp/verify",
+        &headers,
+        &format!("code={code}&token={token}&csrf={csrf}&rd=%2Faccount"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(set_cookie(&resp, "am_session").is_some());
+    assert!(store.latest_audit("login_otp").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn email_otp_rejects_bad_csrf_and_rate_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.email_otp = Some(true);
+    cfg.smtp = Some(authmonkey::config::SmtpConfig {
+        host: "localhost".into(),
+        port: 2525,
+        from: "auth@localhost".into(),
+        username: None,
+        password_env: None,
+        mode: Some("plain".into()),
+        dev_echo: Some(true),
+    });
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+    let resp = send(&router, "GET", "/login/otp", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let headers = [
+        ("cookie", csrf_cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+
+    // Bad CSRF is rejected.
+    let resp = send(
+        &router,
+        "POST",
+        "/login/otp",
+        &headers,
+        "email=alice&csrf=nope",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Rate limit after OTP_PER_HOUR requests.
+    for _ in 0..3 {
+        let resp = send(
+            &router,
+            "POST",
+            "/login/otp",
+            &headers,
+            &format!("email=alice&csrf={csrf}"),
+        )
+        .await;
+        assert!(resp.status() != StatusCode::TOO_MANY_REQUESTS);
+    }
+    let resp = send(
+        &router,
+        "POST",
+        "/login/otp",
+        &headers,
+        &format!("email=alice&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn passkey_login_smoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.public_url = "http://login.example.com:7272".into();
+    cfg.cookie_domain = Some("example.com".into());
+    cfg.passkeys = Some(true);
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    // Login page links to the passkey flow; the flow page itself renders.
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    assert!(body_string(resp).await.contains("/login/passkey"));
+    let resp = send(&router, "GET", "/login/passkey?rd=%2Faccount", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("am-login"));
+
+    // Unauthenticated start yields a challenge for discoverable credentials.
+    let resp = send(&router, "POST", "/login/passkey/start", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("\"state\""));
+    assert!(body.contains("publicKey"));
+
+    // Account management requires a session.
+    let resp = send(&router, "GET", "/account/passkeys", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    // Disabled on instances without passkeys configured.
+    let dir2 = tempfile::tempdir().unwrap();
+    let cfg2 = test_config(dir2.path());
+    let store2 = Arc::new(Store::open(&cfg2.database).unwrap());
+    let router2 = web::router(web::build_app(cfg2, Arc::clone(&store2)).unwrap());
+    let resp = send(&router2, "POST", "/login/passkey/start", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}

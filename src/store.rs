@@ -246,6 +246,147 @@ impl Store {
         Ok(())
     }
 
+    // ---- WebAuthn credentials & email OTP (schema v6) ----
+
+    pub fn add_webauthn_credential(
+        &self,
+        id_b64: &str,
+        user_id: i64,
+        passkey_json: &str,
+        label: &str,
+    ) -> Result<(), StoreError> {
+        self.conn()
+            .execute(
+                "INSERT OR REPLACE INTO webauthn_credentials (id, user_id, passkey_json, label, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id_b64, user_id, passkey_json, label, crate::now()],
+            )?;
+        Ok(())
+    }
+
+    pub fn list_webauthn_credentials(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, label FROM webauthn_credentials WHERE user_id = ?1 ORDER BY created_at",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Full passkey JSONs for a user, for the authentication ceremony.
+    pub fn webauthn_credentials_json(&self, user_id: i64) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT passkey_json FROM webauthn_credentials WHERE user_id = ?1")?;
+        let rows = stmt
+            .query_map(params![user_id], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// user_id owning a credential id, if any.
+    pub fn webauthn_credential_owner(&self, id_b64: &str) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT user_id FROM webauthn_credentials WHERE id = ?1",
+                params![id_b64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn delete_webauthn_credential(
+        &self,
+        id_b64: &str,
+        user_id: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn().execute(
+            "DELETE FROM webauthn_credentials WHERE id = ?1 AND user_id = ?2",
+            params![id_b64, user_id],
+        )? > 0)
+    }
+
+    pub fn put_email_otp(
+        &self,
+        token_hash: &str,
+        user_id: i64,
+        code_hash: &str,
+        rd: &str,
+        ttl_secs: i64,
+    ) -> Result<(), StoreError> {
+        let now = crate::now();
+        self.conn().execute(
+            "INSERT OR REPLACE INTO email_otps (token_hash, user_id, code_hash, rd, attempts, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+            params![token_hash, user_id, code_hash, rd, now, now + ttl_secs],
+        )?;
+        Ok(())
+    }
+
+    /// (user_id, code_hash, rd) for a live pending OTP; bumps nothing.
+    pub fn peek_email_otp(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<(i64, String, String)>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT user_id, code_hash, rd FROM email_otps WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// One attempt on a pending OTP; returns the new attempt count, and
+    /// deletes the row once it is over the limit or consumed by the caller.
+    pub fn bump_email_otp(&self, token_hash: &str) -> Result<i64, StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE email_otps SET attempts = attempts + 1 WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        conn.query_row(
+            "SELECT attempts FROM email_otps WHERE token_hash = ?1",
+            params![token_hash],
+            |r| r.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn take_email_otp(&self, token_hash: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM email_otps WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_email_otps(&self, user_id: i64, since: i64) -> Result<i64, StoreError> {
+        self.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM email_otps WHERE user_id = ?1 AND created_at > ?2",
+                params![user_id, since],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn purge_email_otps(&self, now: i64) -> Result<(), StoreError> {
+        self.conn()
+            .execute("DELETE FROM email_otps WHERE expires_at < ?1", params![now])?;
+        Ok(())
+    }
+
     pub fn delete_user(&self, username: &str) -> Result<bool, StoreError> {
         let n = self
             .conn()
