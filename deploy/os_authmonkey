@@ -40,6 +40,10 @@ authmonkey_precmd()
     fi
     chown -R "${authmonkey_user}:${authmonkey_group}" "${authmonkey_chdir}"
     [ -f "${pidfile}" ] || install -o "${authmonkey_user}" -g "${authmonkey_group}" /dev/null "${pidfile}"
+    if [ -d "$(dirname "${authmonkey_config}")" ]; then
+        chown -R "${authmonkey_user}:${authmonkey_group}" "$(dirname "${authmonkey_config}")"
+        [ -f "${authmonkey_config}" ] && chown "${authmonkey_user}:${authmonkey_group}" "${authmonkey_config}"
+    fi
     [ -f "${authmonkey_config}" ] || {
         echo "authmonkey: config missing: ${authmonkey_config}" >&2
         exit 1
