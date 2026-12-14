@@ -37,8 +37,7 @@ case "$1" in
         ;;
     status)
         if is_running; then
-            echo "running"
-        else
+            echo "running"        else
             echo "stopped"
         fi
         ;;
@@ -79,8 +78,14 @@ case "$1" in
         [ $# -ge 3 ] || { echo "usage: authmonkey_ctl.sh userenable <user> on|off"; exit 1; }
         "$BIN" user enable "$2" "$3" --config "$CONFIG"
         ;;
+    backup)
+        # One consistent snapshot per invocation; the CLI refuses to
+        # overwrite, so each file is unique (timestamped).
+        DEST="/var/db/authmonkey/backup-$(date +%Y%m%dT%H%M%S).db"
+        "$BIN" backup "$DEST" --config "$CONFIG"
+        ;;
     *)
-        echo "usage: authmonkey_ctl.sh {start|stop|restart|status|reconfigure|userlist|useradd|userdel|userpasswd|userenable}"
+        echo "usage: authmonkey_ctl.sh {start|stop|restart|status|reconfigure|userlist|useradd|userdel|userpasswd|userenable|backup}"
         exit 2
         ;;
 esac
