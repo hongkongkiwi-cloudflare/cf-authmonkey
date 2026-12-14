@@ -389,11 +389,8 @@ impl Store {
 
     // ---- admin console ----
 
-    /// Recent audit events, newest first.
-    pub fn list_audit(
-        &self,
-        limit: i64,
-    ) -> Result<Vec<(i64, i64, String, String, String, String)>, StoreError> {
+    /// Recent audit events, newest first: (id, ts, event, user, remote, detail).
+    pub fn list_audit(&self, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, ts, event, username, remote, detail FROM audit ORDER BY id DESC LIMIT ?1",
@@ -1255,6 +1252,9 @@ impl Store {
 
 /// A registered OAuth client (config-pinned or dynamically registered).
 #[derive(Debug, Clone)]
+/// One audit event row: (id, ts, event, username, remote, detail).
+pub type AuditRow = (i64, i64, String, String, String, String);
+
 pub struct Client {
     pub id: String,
     pub name: String,
