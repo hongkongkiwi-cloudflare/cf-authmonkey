@@ -1,5 +1,5 @@
 PLUGIN_NAME=		authmonkey
-PLUGIN_VERSION=		0.3.0
+PLUGIN_VERSION=		0.4.0
 PLUGIN_COMMENT=		AuthMonkey Identity Provider: forward-auth SSO, OAuth server for MCP, own user database, Google/GitHub/OIDC and magic-link login
 PLUGIN_MAINTAINER=	andy@starship.nexus
 PLUGIN_TIER=		3
