@@ -8,6 +8,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
@@ -19,9 +21,11 @@ use crate::config::Config;
 use crate::crypto;
 use crate::oauth;
 use crate::store::{SessionUser, Store, StoreError};
-use crate::templates::{HomeTpl, LoginTpl, LogoutTpl, MessageTpl, SignedOutTpl};
+use crate::templates::{HomeTpl, LoginTpl, LogoutTpl, MessageTpl, SignedOutTpl, TotpTpl};
 
 pub const CSRF_COOKIE: &str = "am_csrf";
+pub(crate) const TOTP_COOKIE: &str = "am_totp";
+const TOTP_PENDING_TTL: Duration = Duration::from_secs(300);
 pub(crate) const LOGIN_CSRF_TTL: Duration = Duration::from_secs(15 * 60);
 const OAUTH_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_LOGIN_BODY: usize = 16 * 1024;
@@ -41,6 +45,8 @@ pub struct App {
     pub hash_permits: Arc<Semaphore>,
     pub http: ureq::Agent,
     pub discovery: oauth::Discovery,
+    /// Per-process key sealing stateless pending-TOTP login tokens.
+    pub pending_key: Vec<u8>,
 }
 
 pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
@@ -55,6 +61,7 @@ pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
             .timeout_write(Duration::from_secs(10))
             .build(),
         discovery: oauth::Discovery::new(),
+        pending_key: crypto::random_token()?.to_vec(),
     };
     crate::issuer::sync_config_clients(&app.cfg, &app.store);
     Ok(app)
@@ -67,6 +74,10 @@ pub fn router(app: App) -> Router {
         .route("/login", get(login_get).post(login_post))
         .route("/login/oauth/{id}", get(oauth_begin))
         .route("/login/oauth/{id}/callback", get(oauth_callback))
+        .route(
+            "/login/totp",
+            get(totp_challenge_get).post(totp_challenge_post),
+        )
         .route("/logout", get(logout_get).post(logout_post))
         .route(
             "/authorize",
@@ -101,6 +112,15 @@ pub fn router(app: App) -> Router {
         .route(
             "/account/identities/unlink",
             post(crate::selfservice::unlink_post),
+        )
+        .route("/account/totp", get(crate::selfservice::totp_setup))
+        .route(
+            "/account/totp/enable",
+            post(crate::selfservice::totp_enable),
+        )
+        .route(
+            "/account/totp/disable",
+            post(crate::selfservice::totp_disable),
         )
         .route(
             "/login/magic",
@@ -484,6 +504,26 @@ async fn login_post(
     let password = std::mem::take(&mut form.password);
     match verify_bounded(&app, password, &hash).await {
         Verify::Pass if user_id.is_some() && enabled => {
+            let user_auth = known.as_ref().expect("checked above");
+            if user_auth.totp_enabled {
+                // Password verified; the factor challenge completes sign-in.
+                let csrf = crypto::hex(&crypto::random_token()?);
+                let pending = pending_mint(&app, user_auth.id, 0, &csrf, &rd)?;
+                let jar = jar.add(auth_cookie(
+                    &app.cfg,
+                    TOTP_COOKIE,
+                    &pending,
+                    TOTP_PENDING_TTL,
+                ));
+                let body = page(
+                    TotpTpl {
+                        csrf: &csrf,
+                        error: "",
+                    },
+                    StatusCode::OK,
+                )?;
+                return Ok((jar, body).into_response());
+            }
             let id = user_id.expect("checked above");
             app.store.throttle_clear(&username)?;
             app.store.purge_expired_sessions(now)?;
@@ -767,6 +807,185 @@ async fn oauth_callback(
             ))
         }
     }
+}
+
+// ---- pending TOTP login tokens (stateless, per-process key) ----
+
+pub(crate) struct PendingLogin {
+    pub user_id: i64,
+    pub tries: u32,
+    pub csrf: String,
+    pub rd: String,
+}
+
+fn pending_mint(
+    app: &App,
+    user_id: i64,
+    tries: u32,
+    csrf: &str,
+    rd: &str,
+) -> anyhow::Result<String> {
+    let exp = crate::now() + 300;
+    let payload = format!("{user_id}|{exp}|{tries}|{csrf}|{rd}");
+    let b64 = URL_SAFE_NO_PAD.encode(payload.as_bytes());
+    let mut material = app.pending_key.clone();
+    material.extend_from_slice(b64.as_bytes());
+    let sig = crypto::hex(&crypto::token_hash(&material));
+    Ok(format!("{b64}.{sig}"))
+}
+
+fn pending_parse(app: &App, value: &str) -> Option<PendingLogin> {
+    let (b64, sig) = value.split_once('.')?;
+    let mut material = app.pending_key.clone();
+    material.extend_from_slice(b64.as_bytes());
+    let expected = crypto::hex(&crypto::token_hash(&material));
+    if !bool::from(sig.as_bytes().ct_eq(expected.as_bytes())) {
+        return None;
+    }
+    let payload = URL_SAFE_NO_PAD.decode(b64).ok()?;
+    let s = String::from_utf8(payload).ok()?;
+    let mut it = s.splitn(5, '|');
+    let user_id = it.next()?.parse().ok()?;
+    let exp = it.next()?.parse::<i64>().ok()?;
+    let tries = it.next()?.parse::<u32>().ok()?;
+    let csrf = it.next()?.to_string();
+    let rd = it.next().unwrap_or("/").to_string();
+    if exp <= crate::now() || tries > 5 {
+        return None;
+    }
+    Some(PendingLogin {
+        user_id,
+        tries,
+        csrf,
+        rd,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct TotpForm {
+    pub code: Option<String>,
+    pub csrf: Option<String>,
+}
+
+async fn totp_challenge_get(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+) -> Result<Response, AppError> {
+    let Some(pending) = jar
+        .get(TOTP_COOKIE)
+        .and_then(|c| pending_parse(&app, c.value()))
+    else {
+        return Ok(Redirect::to("/login").into_response());
+    };
+    page(
+        TotpTpl {
+            csrf: &pending.csrf,
+            error: "",
+        },
+        StatusCode::OK,
+    )
+}
+
+async fn totp_challenge_post(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<TotpForm>,
+) -> Result<Response, AppError> {
+    let Some(cookie_value) = jar.get(TOTP_COOKIE).map(|c| c.value().to_owned()) else {
+        return Ok(Redirect::to("/login").into_response());
+    };
+    let Some(mut pending) = pending_parse(&app, &cookie_value) else {
+        let jar = jar.remove(unset_cookie(&app.cfg, TOTP_COOKIE));
+        let body = message_page(
+            StatusCode::UNAUTHORIZED,
+            "Sign in",
+            "This sign-in attempt expired; start again.".into(),
+        );
+        return Ok((jar, body).into_response());
+    };
+    if !f
+        .csrf
+        .as_deref()
+        .is_some_and(|c| bool::from(c.as_bytes().ct_eq(pending.csrf.as_bytes())))
+    {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Sign in",
+            "Missing or invalid CSRF token.".into(),
+        ));
+    }
+    let Some(user) = app.store.find_user_by_id(pending.user_id)? else {
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Sign in",
+            "Account not found.".into(),
+        ));
+    };
+    let Some(secret) = app.store.totp_secret_for(&user.username)? else {
+        // Factor was disabled mid-flight; finish the sign-in without it.
+        return finish_session(app, jar, pending, user.id, user.username).await;
+    };
+    let code = f.code.unwrap_or_default();
+    if crypto::totp_verify(&secret, &code, crate::now()) {
+        app.store
+            .audit("login_totp_success", &user.username, "", "")?;
+        return finish_session(app, jar, pending, user.id, user.username).await;
+    }
+    pending.tries += 1;
+    if pending.tries >= 5 {
+        let jar = jar.remove(unset_cookie(&app.cfg, TOTP_COOKIE));
+        let _ = app
+            .store
+            .audit("login_totp_failed", &user.username, "", "locked out");
+        let body = message_page(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Sign in",
+            "Too many wrong codes. Start the sign-in again.".into(),
+        );
+        return Ok((jar, body).into_response());
+    }
+    let _ = app.store.audit("login_totp_failed", &user.username, "", "");
+    let fresh = pending_mint(
+        &app,
+        pending.user_id,
+        pending.tries,
+        &pending.csrf,
+        &pending.rd,
+    )?;
+    let jar = jar.add(auth_cookie(&app.cfg, TOTP_COOKIE, &fresh, TOTP_PENDING_TTL));
+    let body = page(
+        TotpTpl {
+            csrf: &pending.csrf,
+            error: "Invalid code.",
+        },
+        StatusCode::UNAUTHORIZED,
+    )?;
+    Ok((jar, body).into_response())
+}
+
+async fn finish_session(
+    app: Arc<App>,
+    jar: CookieJar,
+    pending: PendingLogin,
+    user_id: i64,
+    _username: String,
+) -> Result<Response, AppError> {
+    let now = crate::now();
+    app.store.purge_expired_sessions(now)?;
+    app.store.purge_oauth(now)?;
+    let token = crypto::random_token()?;
+    let token_hash = crypto::token_hash(&token).to_vec();
+    app.store
+        .create_session(user_id, &token_hash, now, app.cfg.session_ttl_secs as i64)?;
+    let jar = jar.remove(unset_cookie(&app.cfg, TOTP_COOKIE));
+    let jar = jar.add(auth_cookie(
+        &app.cfg,
+        app.cfg.cookie_name(),
+        &crypto::hex(&token),
+        app.cfg.session_ttl(),
+    ));
+    let rd = safe_rd(&pending.rd, app.cfg.cookie_domain());
+    Ok((jar, Redirect::to(rd.as_str())).into_response())
 }
 
 async fn logout_get(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Response, AppError> {

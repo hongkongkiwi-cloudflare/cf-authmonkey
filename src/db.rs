@@ -53,6 +53,11 @@ const SCHEMA_V2: &str = "
 CREATE TABLE IF NOT EXISTS linked_accounts (id INTEGER PRIMARY KEY, source TEXT NOT NULL, subject TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE, email TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, UNIQUE (source, subject));
 ";
 
+const SCHEMA_V4: &str = "
+ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;
+";
+
 const SCHEMA_V3: &str = "
 CREATE TABLE IF NOT EXISTS linked_accounts (
     id INTEGER PRIMARY KEY,
@@ -177,6 +182,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch(SCHEMA_V3)
             .context("apply schema v3 (oauth issuer)")?;
         conn.pragma_update(None, "user_version", 3i64)
+            .context("bump user_version")?;
+    }
+    if version < 4 {
+        conn.execute_batch(SCHEMA_V4)
+            .context("apply schema v4 (totp)")?;
+        conn.pragma_update(None, "user_version", 4i64)
             .context("bump user_version")?;
     }
     Ok(())

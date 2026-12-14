@@ -32,6 +32,7 @@ pub struct UserAuth {
     pub display_name: String,
     pub email: String,
     pub enabled: bool,
+    pub totp_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,7 +120,7 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, username, password_hash, display_name, email, enabled
+                "SELECT id, username, password_hash, display_name, email, enabled, totp_enabled
                  FROM users WHERE username = ?1",
                 params![username],
                 |r| {
@@ -130,6 +131,7 @@ impl Store {
                         display_name: r.get(3)?,
                         email: r.get(4)?,
                         enabled: r.get::<_, i64>(5)? != 0,
+                        totp_enabled: r.get::<_, i64>(6)? != 0,
                     })
                 },
             )
@@ -148,7 +150,7 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, username, password_hash, display_name, email, enabled
+                "SELECT id, username, password_hash, display_name, email, enabled, totp_enabled
                  FROM users WHERE id = ?1",
                 params![id],
                 |r| {
@@ -159,6 +161,7 @@ impl Store {
                         display_name: r.get(3)?,
                         email: r.get(4)?,
                         enabled: r.get::<_, i64>(5)? != 0,
+                        totp_enabled: r.get::<_, i64>(6)? != 0,
                     })
                 },
             )
@@ -171,6 +174,57 @@ impl Store {
             params![username, enabled as i64, crate::now()],
         )?;
         Ok(n > 0)
+    }
+
+    /// Store a base32 TOTP secret; the factor stays disabled until the user
+    /// confirms a code from their authenticator app.
+    pub fn set_totp_secret(&self, username: &str, secret_b32: &str) -> Result<bool, StoreError> {
+        let n = self.conn().execute(
+            "UPDATE users SET totp_secret = ?2, totp_enabled = 0, updated_at = ?3 WHERE username = ?1",
+            params![username, secret_b32, crate::now()],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_totp_enabled(&self, username: &str, enabled: bool) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let n = if enabled {
+            conn.execute(
+                "UPDATE users SET totp_enabled = 1, updated_at = ?2 WHERE username = ?1 AND totp_secret != ''",
+                params![username, crate::now()],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE users SET totp_secret = '', totp_enabled = 0, updated_at = ?2 WHERE username = ?1",
+                params![username, crate::now()],
+            )?
+        };
+        Ok(n > 0)
+    }
+
+    pub fn totp_secret_for(&self, username: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT totp_secret FROM users WHERE username = ?1 AND totp_enabled = 1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()?
+            .filter(|s: &String| !s.is_empty()))
+    }
+
+    /// Enrollment secret regardless of enabled state (empty = none stored).
+    pub fn totp_secret_any(&self, username: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT totp_secret FROM users WHERE username = ?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()?
+            .filter(|s: &String| !s.is_empty()))
     }
 
     pub fn delete_user(&self, username: &str) -> Result<bool, StoreError> {

@@ -323,6 +323,104 @@ pub async fn unlink_post(
     Ok(Redirect::to("/account").into_response())
 }
 
+// ---- TOTP self-service ----
+
+pub async fn totp_setup(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Response, AppError> {
+    let (user, token_hash) = match require_session(&app, &jar).await {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let csrf = app.store.session_csrf(&token_hash)?;
+    let secret = match app.store.totp_secret_any(&user.username)? {
+        Some(s) => s,
+        None => {
+            let s = crypto::base32(&crypto::random_token()?[..20]);
+            app.store.set_totp_secret(&user.username, &s)?;
+            s
+        }
+    };
+    let enabled = app
+        .store
+        .find_user_by_id(user.id)?
+        .map(|u| u.totp_enabled)
+        .unwrap_or(false);
+    let uri = format!(
+        "otpauth://totp/AuthMonkey:{}?secret={}&issuer=AuthMonkey",
+        user.username, secret
+    );
+    page(
+        crate::templates::TotpSetupTpl {
+            enabled,
+            secret: &secret,
+            uri: &uri,
+            csrf: &csrf,
+        },
+        StatusCode::OK,
+    )
+}
+
+#[derive(Deserialize)]
+pub struct TotpEnableForm {
+    pub code: Option<String>,
+    pub csrf: Option<String>,
+}
+
+pub async fn totp_enable(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<TotpEnableForm>,
+) -> Result<Response, AppError> {
+    let (user, token_hash) = match require_session(&app, &jar).await {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    if !check_csrf(&app, &token_hash, f.csrf.as_deref()).await? {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Two-factor",
+            "Missing or invalid CSRF token.".into(),
+        ));
+    }
+    let Some(secret) = app.store.totp_secret_any(&user.username)? else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Two-factor",
+            "No pending enrollment; reload the page.".into(),
+        ));
+    };
+    if !crypto::totp_verify(&secret, f.code.as_deref().unwrap_or(""), crate::now()) {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Two-factor",
+            "That code did not match. Check your app and its clock, then try again.".into(),
+        ));
+    }
+    app.store.set_totp_enabled(&user.username, true)?;
+    app.store.audit("totp_enabled", &user.username, "", "")?;
+    Ok(Redirect::to("/account/totp").into_response())
+}
+
+pub async fn totp_disable(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let (user, token_hash) = match require_session(&app, &jar).await {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    if !check_csrf(&app, &token_hash, f.csrf.as_deref()).await? {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Two-factor",
+            "Missing or invalid CSRF token.".into(),
+        ));
+    }
+    app.store.set_totp_enabled(&user.username, false)?;
+    app.store.audit("totp_disabled", &user.username, "", "")?;
+    Ok(Redirect::to("/account/totp").into_response())
+}
+
 // ---- magic links ----
 
 #[derive(Deserialize)]

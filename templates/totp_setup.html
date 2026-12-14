@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Two-factor authentication{% endblock %}
+{% block content %}
+<h1>Two-factor authentication</h1>
+{% if enabled %}
+<p>Time-based codes (TOTP) are <strong>enabled</strong> for password sign-ins.</p>
+<form method="post" action="/account/totp/disable">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="secondary">Disable</button>
+</form>
+{% else %}
+<p>Add an authenticator app (Aegis, 1Password, Google Authenticator, ...) by adding this secret:</p>
+<p><code class="secret">{{ secret }}</code></p>
+<p class="muted small">Or paste this URI into your app:<br><code class="secret">{{ uri }}</code></p>
+<p>Then enter the current 6-digit code to confirm:</p>
+<form method="post" action="/account/totp/enable">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="code">6-digit code</label>
+  <input id="code" type="text" name="code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" required>
+  <button type="submit">Enable</button>
+</form>
+{% endif %}
+<p class="muted small"><a href="/account">Back to your account</a></p>
+{% endblock %}

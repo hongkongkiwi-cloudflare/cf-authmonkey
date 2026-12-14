@@ -108,3 +108,21 @@ pub struct MagicTpl<'a> {
     pub rd: &'a str,
     pub rd_enc: &'a str,
 }
+
+/// Second-factor challenge shown after a correct password.
+#[derive(Template)]
+#[template(path = "totp.html")]
+pub struct TotpTpl<'a> {
+    pub csrf: &'a str,
+    pub error: &'a str,
+}
+
+/// TOTP enrollment/management page.
+#[derive(Template)]
+#[template(path = "totp_setup.html")]
+pub struct TotpSetupTpl<'a> {
+    pub enabled: bool,
+    pub secret: &'a str,
+    pub uri: &'a str,
+    pub csrf: &'a str,
+}

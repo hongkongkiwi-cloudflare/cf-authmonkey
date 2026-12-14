@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Two-factor code{% endblock %}
+{% block content %}
+<h1>Two-factor code</h1>
+{% if !error.is_empty() %}
+<p class="error">{{ error }}</p>
+{% endif %}
+<form method="post" action="/login/totp">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="code">6-digit code from your authenticator app</label>
+  <input id="code" type="text" name="code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" required autofocus>
+  <button type="submit">Verify</button>
+</form>
+{% endblock %}

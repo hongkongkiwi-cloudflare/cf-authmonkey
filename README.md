@@ -192,7 +192,8 @@ for every request through Caddy.
 | OAuth 2.1 / OIDC authorization server | yes (for MCP and any OAuth client) |
 | dynamic client registration (RFC 7591) | yes |
 | refresh-token rotation + reuse detection | yes |
-| TOTP / 2FA, passkeys, email OTP codes | **not yet** (open) |
+| TOTP 2FA (authenticator apps) | yes (enroll at /account/totp, challenge after password login) |
+| passkeys/WebAuthn, email OTP codes | **not yet** (open) |
 
 ## OAuth/OIDC authorization server (the MCP story)
 

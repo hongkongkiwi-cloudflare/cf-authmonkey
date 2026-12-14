@@ -385,6 +385,175 @@ fn backup_snapshot_contains_users() {
 }
 
 #[test]
+fn totp_rfc6238_vector() {
+    // RFC 6238 Appendix B secret (ASCII "12345678901234567890").
+    let secret = crypto::base32(b"12345678901234567890");
+    assert_eq!(secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    assert_eq!(crypto::totp_at(&secret, 1), Some("287082".into()));
+    assert_eq!(crypto::totp_verify(&secret, "287082", 59), true);
+    assert_eq!(crypto::totp_verify(&secret, "287082", 59 + 61), false); // outside skew
+    assert_eq!(crypto::totp_verify(&secret, "abcdef", 59), false);
+}
+
+#[tokio::test]
+async fn totp_login_flow() {
+    let (router, store, _dir) = setup();
+    let secret = crypto::base32(b"12345678901234567890");
+    store.set_totp_secret("alice", &secret).unwrap();
+    store.set_totp_enabled("alice", true).unwrap();
+
+    // Password step succeeds but hands over to the factor challenge.
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let form =
+        format!("username=alice&password=correct%20horse%20battery&csrf={csrf}&rd=%2Faccount");
+    let resp = send(
+        &router,
+        "POST",
+        "/login",
+        &login_headers(&csrf_cookie),
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(set_cookie(&resp, "am_session").is_none());
+    let totp_cookie = cookie_pair(set_cookie(&resp, "am_totp").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    assert!(csrf.len() == 64);
+
+    // Wrong code: bounce, but keep the attempt alive.
+    let headers = [
+        ("cookie", totp_cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let resp = send(
+        &router,
+        "POST",
+        "/login/totp",
+        &headers,
+        &format!("code=000000&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Correct code for the current 30-second step.
+    let code = crypto::totp_at(&secret, (authmonkey::now() as u64) / 30).unwrap();
+    let resp = send(
+        &router,
+        "POST",
+        "/login/totp",
+        &headers,
+        &format!("code={code}&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(set_cookie(&resp, "am_session").is_some());
+
+    // Session verifies.
+    let session = set_cookie(&resp, "am_session").unwrap().to_string();
+    let token = session
+        .split(';')
+        .next()
+        .unwrap()
+        .trim_start_matches("am_session=")
+        .to_string();
+    let cookie = format!("am_session={token}");
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("cookie", cookie.as_str()),
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-method", "GET"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn totp_enrollment_flow() {
+    let (router, store, _dir) = setup();
+    let token = crypto::random_token().unwrap();
+    let token_hash = crypto::token_hash(&token);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(alice.id, &token_hash, authmonkey::now(), 3600)
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&token));
+
+    let resp = send(
+        &router,
+        "GET",
+        "/account/totp",
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    let secret = page
+        .split("<code class=\"secret\">")
+        .nth(1)
+        .and_then(|s| s.split('<').next())
+        .expect("secret shown")
+        .to_string();
+    assert_eq!(secret.len(), 32);
+    assert!(page.contains("otpauth://totp/AuthMonkey:alice"));
+
+    // Wrong code does not enable.
+    let csrf = hidden_csrf(&page);
+    let resp = send(
+        &router,
+        "POST",
+        "/account/totp/enable",
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("code=000000&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(!store.find_user("alice").unwrap().unwrap().totp_enabled);
+
+    // Correct code enables the factor; password login then challenges.
+    let code = crypto::totp_at(&secret, (authmonkey::now() as u64) / 30).unwrap();
+    let resp = send(
+        &router,
+        "POST",
+        "/account/totp/enable",
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("code={code}&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(store.find_user("alice").unwrap().unwrap().totp_enabled);
+
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let form = format!("username=alice&password=correct%20horse%20battery&csrf={csrf}&rd=%2F");
+    let resp = send(
+        &router,
+        "POST",
+        "/login",
+        &login_headers(&csrf_cookie),
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(set_cookie(&resp, "am_session").is_none());
+}
+
+#[test]
 fn safe_rd_redirect_targets() {
     let dom = Some("example.com");
     assert_eq!(web::safe_rd("", dom), "/");
