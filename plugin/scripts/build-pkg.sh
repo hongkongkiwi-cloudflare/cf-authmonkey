@@ -23,6 +23,7 @@ mkdir -p "$STAGE/usr/local" "$OUT_DIR"
 cp -R "$REPO_ROOT/src/etc" "$REPO_ROOT/src/opnsense" "$STAGE/usr/local/"
 
 if [ -n "${AUTHMONKEY_BIN:-}" ]; then
+    mkdir -p "$STAGE/usr/local/bin"
     install -m 0755 "$AUTHMONKEY_BIN" "$STAGE/usr/local/bin/authmonkey"
 else
     echo "==> NOTE: AUTHMONKEY_BIN not set; package will not contain the service binary." >&2
