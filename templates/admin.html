@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}AuthMonkey admin{% endblock %}
+{% block content %}
+<h1>Admin console</h1>
+<p class="muted">Signed in as {{ username }}. Members of the <code>admins</code> group only.</p>
+
+<h2>Users and groups</h2>
+<table>
+  <tr><th>User</th><th>Display</th><th>Email</th><th>Status</th><th>Groups</th><th>Add group</th><th></th></tr>
+{% for u in users %}
+  <tr>
+    <td><code>{{ u.username }}</code></td>
+    <td>{{ u.display }}</td>
+    <td>{{ u.email }}</td>
+    <td>{% if u.enabled %}enabled{% else %}disabled{% endif %}</td>
+    <td>
+{% for g in u.groups %}
+      <form method="post" action="/admin/groups" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="username" value="{{ u.username }}">
+        <input type="hidden" name="group" value="{{ g }}">
+        <input type="hidden" name="action" value="remove">
+        <code>{{ g }}</code> <button type="submit">✕</button>
+      </form>
+{% endfor %}
+    </td>
+    <td>
+      <form method="post" action="/admin/groups" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="username" value="{{ u.username }}">
+        <input type="hidden" name="action" value="add">
+        <input type="text" name="group" placeholder="group" size="10" required>
+        <button type="submit">Add</button>
+      </form>
+    </td>
+    <td></td>
+  </tr>
+{% endfor %}
+</table>
+<p class="muted small">Membership changes apply to the next sign-in and to policies evaluated live.</p>
+
+<h2>OAuth clients</h2>
+<table>
+  <tr><th>Client</th><th>Name</th><th>Origin</th><th>Redirect URIs</th><th>Scopes</th><th>Introspect</th><th></th></tr>
+{% for c in clients %}
+  <tr>
+    <td><code>{{ c.id }}</code></td>
+    <td>{{ c.name }}</td>
+    <td>{{ c.source }}</td>
+    <td class="small">{{ c.redirect_uris }}</td>
+    <td class="small">{{ c.scopes }}</td>
+    <td>{% if c.allow_introspect %}yes{% else %}no{% endif %}</td>
+    <td>
+      <form method="post" action="/admin/clients" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="client_id" value="{{ c.id }}">
+        <input type="hidden" name="action" value="toggle_introspect">
+        <button type="submit">Toggle introspect</button>
+      </form>
+      <form method="post" action="/admin/clients" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="client_id" value="{{ c.id }}">
+        <input type="hidden" name="action" value="revoke">
+        <button type="submit">Revoke</button>
+      </form>
+    </td>
+  </tr>
+{% endfor %}
+</table>
+<p class="muted small">Revoking deletes the client row and all its tokens. DCR-registered clients (origin <code>dcr</code>) should be reviewed before they are trusted.</p>
+
+<h2>Audit log (latest 100)</h2>
+<table class="audit">
+  <tr><th>#</th><th>When</th><th>Event</th><th>User</th><th>Source</th><th>Detail</th></tr>
+{% for a in audit %}
+  <tr>
+    <td>{{ a.id }}</td>
+    <td>{{ a.ts }}</td>
+    <td><code>{{ a.event }}</code></td>
+    <td>{{ a.username }}</td>
+    <td>{{ a.source }}</td>
+    <td class="small">{{ a.detail }}</td>
+  </tr>
+{% endfor %}
+</table>
+<p><a href="/account">Back to account</a></p>
+{% endblock %}

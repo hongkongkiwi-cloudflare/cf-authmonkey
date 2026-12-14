@@ -26,7 +26,7 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     bool::from(a.trim().as_bytes().ct_eq(b.as_bytes()))
 }
 
-fn fmt_age(now: i64, then: i64) -> String {
+pub(crate) fn fmt_age(now: i64, then: i64) -> String {
     let d = (now - then).max(0);
     if d < 60 {
         format!("{d}s ago")
@@ -656,17 +656,6 @@ pub async fn otp_page(
         )?,
     )
         .into_response())
-}
-
-fn csrf_from_cookie(jar: &CookieJar, form: Option<&str>) -> bool {
-    match (
-        jar.get(crate::web::CSRF_COOKIE)
-            .map(|c| c.value().to_owned()),
-        form,
-    ) {
-        (Some(a), Some(b)) => bool::from(a.as_bytes().ct_eq(b.as_bytes())),
-        _ => false,
-    }
 }
 
 /// POST /login/otp — send the 6-digit code to the user's email address.

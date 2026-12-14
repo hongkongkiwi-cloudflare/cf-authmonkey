@@ -1377,3 +1377,159 @@ async fn passkey_login_smoke() {
     let resp = send(&router2, "POST", "/login/passkey/start", &[], "").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn admin_console_gate_groups_and_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.clients = vec![authmonkey::config::OAuthClient {
+        id: "mcp".into(),
+        name: "MCP box".into(),
+        secret_env: Some("AM_ADMIN_TEST_SECRET".into()),
+        redirect_uris: vec!["https://mcp.example.com/cb".into()],
+        scopes: None,
+        allow_client_credentials: Some(false),
+        allow_introspect: Some(true),
+    }];
+    unsafe { std::env::set_var("AM_ADMIN_TEST_SECRET", "mcp-secret-admin-test") };
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    store.add_group("alice", "admins").unwrap();
+    store
+        .create_user("bob", &hash, "Bob", "bob@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    // Sessions via the store (login flow is covered elsewhere).
+    let token = crypto::random_token().unwrap();
+    let alice_id = store.find_user("alice").unwrap().unwrap().id;
+    store
+        .create_session(
+            alice_id,
+            &crypto::token_hash(&token),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let admin_cookie = format!("am_session={}", crypto::hex(&token));
+    let bob_token = crypto::random_token().unwrap();
+    let bob_id = store.find_user("bob").unwrap().unwrap().id;
+    store
+        .create_session(
+            bob_id,
+            &crypto::token_hash(&bob_token),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let bob_cookie = format!("am_session={}", crypto::hex(&bob_token));
+
+    // No session → login redirect; non-admin → 403.
+    let resp = send(&router, "GET", "/admin", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let resp = send(
+        &router,
+        "GET",
+        "/admin",
+        &[("cookie", bob_cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Admin sees users, the pinned client, and audit rows.
+    let resp = send(
+        &router,
+        "GET",
+        "/admin",
+        &[("cookie", admin_cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("Admin console"));
+    assert!(page.contains("alice"));
+    assert!(page.contains("mcp"));
+    let csrf = hidden_csrf(&page);
+
+    // Group add/remove round-trip.
+    let headers = [
+        ("cookie", admin_cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/groups",
+        &headers,
+        &format!("username=bob&group=beta&action=add&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        store
+            .list_users()
+            .unwrap()
+            .iter()
+            .find(|u| u.username == "bob")
+            .unwrap()
+            .groups
+            .contains(&"beta".to_string())
+    );
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/groups",
+        &headers,
+        &format!("username=bob&group=beta&action=remove&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        !store
+            .list_users()
+            .unwrap()
+            .iter()
+            .find(|u| u.username == "bob")
+            .unwrap()
+            .groups
+            .contains(&"beta".to_string())
+    );
+
+    // Client introspect toggle and revoke (tokens die with the client).
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/clients",
+        &headers,
+        &format!("client_id=mcp&action=toggle_introspect&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(!store.find_client("mcp").unwrap().unwrap().allow_introspect);
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/clients",
+        &headers,
+        &format!("client_id=mcp&action=revoke&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(store.find_client("mcp").unwrap().is_none());
+
+    // Bad CSRF is refused.
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/groups",
+        &headers,
+        "username=bob&group=beta&action=add&csrf=nope",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

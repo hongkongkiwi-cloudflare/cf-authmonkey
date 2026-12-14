@@ -5,7 +5,6 @@
 //! finished credential is persisted as serialized JSON in webauthn_credentials.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 use axum::extract::State;
 use axum::http::{StatusCode, header};
@@ -27,12 +26,10 @@ use crate::{crypto, selfservice};
 const WA_STATE_TTL: i64 = 120;
 const MAX_WA_STATES: usize = 512;
 
-pub(crate) enum WaState {
+pub enum WaState {
     Register(PasskeyRegistration, i64, Vec<u8>), // state, created, session token hash
     Authenticate(PasskeyAuthentication, i64),
 }
-
-pub(crate) type WaStates = Mutex<HashMap<String, WaState>>;
 
 /// Build the relying party from config; None when passkeys are disabled
 /// (they need cookie_domain as the RP id).

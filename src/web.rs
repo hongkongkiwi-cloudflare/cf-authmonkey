@@ -50,7 +50,7 @@ pub struct App {
     /// WebAuthn relying party; None unless passkeys are enabled.
     pub wa: Option<webauthn_rs::prelude::Webauthn>,
     /// In-flight passkey ceremonies, keyed by a random token.
-    pub wa_states: crate::passkey::WaStates,
+    pub wa_states: std::sync::Mutex<std::collections::HashMap<String, crate::passkey::WaState>>,
 }
 
 pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
@@ -113,6 +113,9 @@ pub fn router(app: App) -> Router {
             get(crate::selfservice::otp_page).post(crate::selfservice::otp_request),
         )
         .route("/login/otp/verify", post(crate::selfservice::otp_verify))
+        .route("/admin", get(crate::admin::admin_page))
+        .route("/admin/groups", post(crate::admin::groups_post))
+        .route("/admin/clients", post(crate::admin::clients_post))
         .route("/introspect", post(crate::issuer::introspect))
         .route("/revoke", post(crate::issuer::revoke))
         .route("/register", post(crate::issuer::register))

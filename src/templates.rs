@@ -164,3 +164,43 @@ pub struct OtpVerifyTpl<'a> {
     pub rd: &'a str,
     pub error: &'a str,
 }
+
+/// Admin console rows: one user with their groups.
+pub struct AdminUserView<'a> {
+    pub username: &'a str,
+    pub display: &'a str,
+    pub email: &'a str,
+    pub enabled: bool,
+    pub groups: &'a [String],
+}
+
+/// Admin console rows: one audit event.
+pub struct AdminAuditView<'a> {
+    pub id: i64,
+    pub ts: String,
+    pub event: &'a str,
+    pub username: &'a str,
+    pub source: &'a str,
+    pub detail: &'a str,
+}
+
+/// Admin console rows: one OAuth client.
+pub struct AdminClientView<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub source: &'a str,
+    pub redirect_uris: &'a str,
+    pub scopes: &'a str,
+    pub allow_introspect: bool,
+}
+
+/// /admin — operator pages (users+groups, audit, clients).
+#[derive(Template)]
+#[template(path = "admin.html")]
+pub struct AdminTpl<'a> {
+    pub username: &'a str,
+    pub users: &'a [AdminUserView<'a>],
+    pub audit: &'a [AdminAuditView<'a>],
+    pub clients: &'a [AdminClientView<'a>],
+    pub csrf: &'a str,
+}

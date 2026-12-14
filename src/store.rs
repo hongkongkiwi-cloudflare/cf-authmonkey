@@ -387,6 +387,86 @@ impl Store {
         Ok(())
     }
 
+    // ---- admin console ----
+
+    /// Recent audit events, newest first.
+    pub fn list_audit(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(i64, i64, String, String, String, String)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, event, username, remote, detail FROM audit ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_group(&self, username: &str, group: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM user_groups
+             WHERE user_id = (SELECT id FROM users WHERE username = ?1)
+               AND group_id = (SELECT id FROM groups WHERE name = ?2)",
+            params![username, group],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_clients(&self) -> Result<Vec<Client>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, secret_hash, redirect_uris, scopes,
+                    allow_client_credentials, allow_introspect, source
+             FROM oauth_clients ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let uris: String = r.get(3)?;
+                let scopes: String = r.get(4)?;
+                Ok(Client {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    secret_hash: r.get(2)?,
+                    redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
+                    scopes: scopes
+                        .split([' ', ','])
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                    allow_client_credentials: r.get::<_, i64>(5)? != 0,
+                    allow_introspect: r.get::<_, i64>(6)? != 0,
+                    source: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_client(&self, client_id: &str) -> Result<bool, StoreError> {
+        Ok(self.conn().execute(
+            "DELETE FROM oauth_clients WHERE id = ?1",
+            params![client_id],
+        )? > 0)
+    }
+
+    pub fn set_client_introspect(&self, client_id: &str, allow: bool) -> Result<bool, StoreError> {
+        Ok(self.conn().execute(
+            "UPDATE oauth_clients SET allow_introspect = ?2 WHERE id = ?1",
+            params![client_id, i64::from(allow)],
+        )? > 0)
+    }
+
     pub fn delete_user(&self, username: &str) -> Result<bool, StoreError> {
         let n = self
             .conn()
@@ -999,6 +1079,20 @@ impl Store {
     pub fn revoke_client_tokens(&self, user_id: i64, client_id: &str) -> Result<(), StoreError> {
         let conn = self.conn();
         Self::revoke_client_tokens_conn(&conn, user_id, client_id)
+    }
+
+    /// Revoke every token issued to a client (admin revoke path).
+    pub fn revoke_all_client_tokens(&self, client_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM refresh_tokens WHERE client_id = ?1",
+            params![client_id],
+        )?;
+        conn.execute(
+            "DELETE FROM access_tokens WHERE client_id = ?1",
+            params![client_id],
+        )?;
+        Ok(())
     }
 
     fn revoke_client_tokens_conn(

@@ -239,7 +239,36 @@ servers anyway).
 - list authorized applications and revoke them (this deletes the consent and
   all tokens for that user+client),
 - unlink external identities (refused while the account has no local
-  password, so you cannot lock yourself out).
+  password, so you cannot lock yourself out),
+- enroll TOTP two-factor at `/account/totp`,
+- enroll and remove passkeys at `/account/passkeys`.
+
+## Sign-in methods
+
+Password (with TOTP second factor when enrolled), passkeys (WebAuthn,
+`passkeys = true` + `cookie_domain` set), email magic links
+(`magic_links = true`), and email one-time codes (`email_otp = true`) —
+both need a working `smtp` relay (`mode = "none"` disables sending;
+`dev_echo = true` writes the link/code into the audit log instead of
+emailing, which is what the integration tests use).
+
+## Database backup
+
+`authmonkey backup` writes a consistent online snapshot (SQLite backup
+API). The plugin registers it as configd action `authmonkey.backup`
+(`configctl authmonkey backup` from the shell). To schedule it nightly:
+**System → Settings → Cron → +**, pick command `authmonkey.backup`, set
+`0 3 * * *`, enable. The rc script also snapshots the database on every
+service start (before schema migrations run; disable with
+`authmonkey_backup_on_start=NO` in `/etc/rc.conf.d/authmonkey`).
+
+## Admin console
+
+`/admin` (members of the `admins` group only) has the operator pages:
+
+- users with group add/remove (the `admins` group gates this page),
+- recent audit events (the last 100 entries),
+- OAuth clients: revoke DCR-registered clients, toggle `allow_introspect`.
 
 ## Tests and checks
 

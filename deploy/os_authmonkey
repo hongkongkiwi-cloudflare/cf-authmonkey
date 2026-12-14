@@ -48,6 +48,12 @@ authmonkey_precmd()
         echo "authmonkey: config missing: ${authmonkey_config}" >&2
         exit 1
     }
+    # Safety net for upgrades: snapshot the database before a new binary
+    # (possibly with schema migrations) touches it. Best effort.
+    if [ "${authmonkey_backup_on_start:=YES}" = YES ] && [ -x "${procname}" ]; then
+        su -m "${authmonkey_user}" -c "${procname} backup --config ${authmonkey_config}" >/dev/null 2>&1 || \
+            echo "authmonkey: pre-start backup failed (continuing)" >&2
+    fi
 }
 
 run_rc_command "$1"
