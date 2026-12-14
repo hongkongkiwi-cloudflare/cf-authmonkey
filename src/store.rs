@@ -929,6 +929,20 @@ impl Store {
             )
             .optional()?)
     }
+
+    /// Consistent online backup (SQLite backup API) — safe to run while the
+    /// service is live. `dest` must not be an existing database file.
+    pub fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
+        let mut dst = Connection::open(dest)?;
+        use rusqlite::backup::Backup;
+        let src = self.conn();
+        Backup::new(&src, &mut dst)?.run_to_completion(
+            64,
+            std::time::Duration::from_millis(20),
+            None,
+        )?;
+        Ok(())
+    }
 }
 
 /// A registered OAuth client (config-pinned or dynamically registered).

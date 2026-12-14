@@ -1,5 +1,5 @@
 use std::io::{BufRead, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -11,6 +11,7 @@ use crate::web;
 pub fn run(argv: &[String]) -> Result<i32> {
     match argv.first().map(String::as_str) {
         Some("serve") => cmd_serve(&argv[1..]),
+        Some("backup") => cmd_backup(&argv[1..]),
         Some("check") => cmd_check(&argv[1..]),
         Some("user") => cmd_user(&argv[1..]),
         Some("--help") | Some("-h") | Some("help") | None => {
@@ -38,7 +39,7 @@ usage:
   authmonkey user rm <USERNAME> --yes [--config PATH]
   authmonkey user list [--json] [--config PATH]
 
-Passwords are read from stdin, one line. The default config file is
+Passwords are read from stdin, one line. `backup` writes a consistent snapshot of the SQLite store (safe while the service runs). The default config file is
 ./authmonkey.toml; settings can also come from AUTHMONKEY_* environment
 variables, which win over the file."
     );
@@ -134,6 +135,20 @@ fn cmd_serve(args: &[String]) -> Result<i32> {
     let cfg = config_from(args)?;
     let rt = tokio::runtime::Runtime::new().context("start tokio runtime")?;
     rt.block_on(web::serve(cfg))?;
+    Ok(0)
+}
+
+fn cmd_backup(args: &[String]) -> Result<i32> {
+    let Some(dest) = positional(args) else {
+        bail!("usage: authmonkey backup <DEST.db> [--config PATH]");
+    };
+    if Path::new(dest).exists() {
+        bail!("refusing to overwrite existing file: {dest}");
+    }
+    let cfg = config_from(args)?;
+    let store = Store::open(&cfg.database)?;
+    store.backup_to(Path::new(dest))?;
+    println!("backup written to {dest}");
     Ok(0)
 }
 

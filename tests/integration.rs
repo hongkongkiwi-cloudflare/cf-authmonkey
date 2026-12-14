@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use base64::Engine as _;
 use authmonkey::config::Config;
 use authmonkey::crypto;
 use authmonkey::store::{Store, StoreError};
 use authmonkey::web;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use base64::Engine as _;
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -372,6 +372,16 @@ async fn password_change_takes_effect() {
         &u.password_hash
     ));
     assert!(!store.set_password("ghost", &new_hash).unwrap());
+}
+
+#[test]
+fn backup_snapshot_contains_users() {
+    let (_router, store, dir) = setup();
+    let dest = dir.path().join("backup.db");
+    store.backup_to(&dest).unwrap();
+    let copy = Store::open(&dest).unwrap();
+    assert!(copy.find_user("alice").unwrap().is_some());
+    assert!(copy.latest_audit("login_success").is_ok());
 }
 
 #[test]
