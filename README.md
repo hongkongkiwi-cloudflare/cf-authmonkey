@@ -1,13 +1,19 @@
 # authmonkey
 
 A small self-hosted identity provider in Rust, with its own user database,
-designed to sit in front of everything on an OPNsense box.
+designed to sit in front of everything on an OPNsense box. Part of the
+[`hongkongkiwi-home`](https://github.com/hongkongkiwi-home) OPNsense plugin
+collection.
 
-Milestone 1 (this repo) is a **forward-auth gate**: a login portal plus a
-verify endpoint that a reverse proxy calls before serving any app. Milestone 2
-adds an OIDC issuer (discovery, authorize, token, JWKS) for apps that do their
-own login. The planned [os-authmonkey plugin](#opnsense-plugin) wraps this
-service in OPNsense GUI pages.
+This repository ships the standalone `authmonkey` service — a **forward-auth
+gate** (login portal, `/api/verify`, per-app group policies, external
+Google/GitHub/OIDC login sources, and magic-link sign-in), an **OAuth 2.1 /
+OIDC authorization server** (discovery, PKCE `/authorize`, `/token`, RFC 7591
+`/register`, RFC 7662 `/introspect`, RFC 7009 `/revoke` with opaque tokens),
+and a `/account` **self-service portal** — along with the
+[os-authmonkey plugin](#opnsense-plugin) in [`plugin/`](plugin/) that wraps
+the service in OPNsense GUI pages. Signed JWT/JWKS ID tokens and MFA
+(TOTP/passkeys) remain on the roadmap.
 
 ## Why this shape
 
@@ -32,43 +38,61 @@ come later through core's SSO provider hook.
 ## Layout
 
 ```
-src/main.rs      CLI entry point (tracing init, dispatch)
-src/cli.rs       serve, check, user add/passwd/rm/list
-src/config.rs    TOML + AUTHMONKEY_* env config, validation
-src/db.rs        SQLite open, PRAGMAs, migrations (PRAGMA user_version)
-src/store.rs     users, groups, sessions, throttles, audit (one Mutex<Connection>)
-src/crypto.rs    Argon2id hashing, token generation, SHA-256 token digests
-src/web.rs       axum router, handlers, forward-auth contract
-templates/       askama HTML pages + stylesheet
-tests/           store and HTTP-level integration tests
+src/main.rs         CLI entry point (tracing init, dispatch)
+src/lib.rs          library module exports and clock helper
+src/cli.rs          serve, check, backup, user add/passwd/enable/rm/list
+src/config.rs       TOML + AUTHMONKEY_* env config, validation
+src/db.rs           SQLite open, PRAGMAs, migrations (PRAGMA user_version)
+src/store.rs        users, groups, sessions, throttles, audit, OAuth/magic-link storage (one Mutex<Connection>)
+src/crypto.rs       Argon2id hashing, token generation, SHA-256 token digests
+src/web.rs          axum router, forward-auth verify, login/logout, OAuth source callbacks
+src/oauth.rs        external login providers (Google, GitHub, OIDC discovery)
+src/issuer.rs       OAuth 2.1 / OIDC authorization server (/authorize, /token, /register, /introspect, /revoke)
+src/selfservice.rs  /account self-service portal and magic-link sign-in
+src/smtp.rs         SMTP mail delivery (plain, STARTTLS, TLS, dev_echo)
+src/templates.rs    askama template view models
+templates/          askama HTML pages + stylesheet
+tests/              store and HTTP-level integration tests
+deploy/             manual FreeBSD/OPNsense rc script, example TOML, deploy guide
+scripts/            FreeBSD release binary build script (build-freebsd.sh)
+plugin/             OPNsense os-authmonkey plugin wrapper and .pkg build script
 ```
 
 ## Quickstart (local)
 
 ```sh
 cargo build
-authmonkey check
-printf '%s\n' 'a-long-password' | authmonkey user add alice --group admins
-authmonkey serve                     # config from ./authmonkey.toml + env
+./target/debug/authmonkey check
+printf '%s\n' 'a-long-password' | ./target/debug/authmonkey user add alice --group admins
+./target/debug/authmonkey serve      # config from ./authmonkey.toml + env
 ```
 
-Passwords are read from stdin, one line; the CLI refuses a TTY so nothing
-echoes. `authmonkey user list --json` emits machine-readable rows for the
-plugin's PHP layer.
+Passwords are read from stdin (one line, 8–1024 characters) or via
+`--password-file PATH`; the CLI refuses a TTY so nothing echoes.
+`authmonkey user list --json` emits machine-readable rows for the plugin's
+PHP layer, and `authmonkey backup <DEST.db>` writes a consistent online
+snapshot via the SQLite backup API.
 
 ## Configuration
 
 File (`--config PATH`, default `./authmonkey.toml`), overridden by
 `AUTHMONKEY_*` environment variables:
 
-| key                | env                         | default                  | meaning |
-|--------------------|-----------------------------|--------------------------|---------|
-| `listen`           | `AUTHMONKEY_LISTEN`         | `127.0.0.1:7272`         | bind address; keep it loopback-only |
-| `database`         | `AUTHMONKEY_DATABASE`       | `authmonkey.db`          | SQLite file (0600, parent dir 0700) |
-| `public_url`       | `AUTHMONKEY_PUBLIC_URL`     | `http://127.0.0.1:7272`  | portal base URL, no path |
-| `cookie_domain`    | `AUTHMONKEY_COOKIE_DOMAIN`  | unset                    | parent domain for the session cookie and redirect allow-list |
-| `session_ttl_secs` | `AUTHMONKEY_SESSION_TTL_SECS` | `43200`                | absolute session lifetime (min 300) |
-| `secure_cookies`   | `AUTHMONKEY_SECURE_COOKIES` | https ? true : false     | forces the `__Secure-` cookie name |
+| key                    | env                               | default                     | meaning |
+|------------------------|-----------------------------------|-----------------------------|---------|
+| `listen`               | `AUTHMONKEY_LISTEN`               | `127.0.0.1:7272`            | bind address; keep it loopback-only |
+| `database`             | `AUTHMONKEY_DATABASE`             | `authmonkey.db`             | SQLite file (0600, parent dir 0700) |
+| `public_url`           | `AUTHMONKEY_PUBLIC_URL`           | `http://127.0.0.1:7272`     | portal base URL, no path |
+| `cookie_domain`        | `AUTHMONKEY_COOKIE_DOMAIN`        | unset                       | parent domain for the session cookie and redirect allow-list |
+| `session_ttl_secs`     | `AUTHMONKEY_SESSION_TTL_SECS`     | `43200`                     | absolute session lifetime (min 300) |
+| `secure_cookies`       | `AUTHMONKEY_SECURE_COOKIES`       | `true` if `https://`, else `false` | sets `Secure` and uses the `__Secure-am_session` cookie name |
+| `audit_retention_days` | `AUTHMONKEY_AUDIT_RETENTION_DAYS` | `90`                        | prune audit rows older than N days on login (`0` keeps forever) |
+| `magic_links`          | `AUTHMONKEY_MAGIC_LINKS`          | `false`                     | enable magic-link e-mail login (requires `[smtp]` with `mode != "none"`) |
+| `dynamic_registration` | `AUTHMONKEY_DYNAMIC_REGISTRATION` | `true`                      | enable RFC 7591 dynamic client registration (`/register`) |
+
+Structured sections (`[[sources]]`, `[[policies]]`, `[[clients]]`, `[smtp]`)
+are configured in TOML; see
+[`deploy/gatekeeper.toml.example`](deploy/gatekeeper.toml.example).
 
 ## Forward-auth contract
 
@@ -86,8 +110,10 @@ app1.example.com {
 }
 ```
 
-- `GET /api/verify` with a valid session returns **2xx** plus `Remote-User`,
-  `Remote-Groups` (comma-separated), `Remote-Name`, `Remote-Email`.
+- `GET /api/verify` with a valid session (and matching `[[policies]]` group,
+  if configured for that host) returns **2xx** plus `Remote-User`,
+  `Remote-Groups` (comma-separated), `Remote-Name`, `Remote-Email`. Authenticated
+  users denied by a host policy receive **403** JSON (`{"error":"forbidden"}`).
 - Otherwise the response is copied back to the client: browser GETs get a
   **303** to `{public_url}/login?rd=<original URL>`; API clients (non-GET
   methods, XHR, or no `text/html` in `Accept`) get a bare **401** JSON body.
@@ -111,17 +137,20 @@ app1.example.com {
 - Pages: strict CSP (`default-src 'none'`, no JS), nosniff, DENY frames,
   no-referrer; `no-store` on everything authenticated.
 - Audit table records login success/failure (with lockout and disabled-user
-  detail), and logout.
+  detail), OAuth logins, and logout, with automatic retention pruning on login
+  (`audit_retention_days`, default 90).
 
-Known gaps, deliberately out of milestone 1: per-app authorization policies
-(host → group rules), OIDC issuer, MFA/WebAuthn, audit pruning, password
-reset flows, admin web UI (the OPNsense plugin pages will cover it).
+Remaining gaps: MFA/TOTP and WebAuthn/passkeys, email OTP codes, signed
+JWT/JWKS ID tokens, and unauthenticated forgotten-password reset flows
+(logged-in users can change their password at `/account`, and admins can
+reset passwords via the CLI or the OPNsense plugin GUI).
 
 ## External login providers (Google, GitHub, any OIDC)
 
 Authentik-style "sources": each one is a button on the login page. Configure
-them in `[[sources]]` (see `deploy/authmonkey.toml.example`); secrets come
-from the environment via `client_secret_env`, never from the TOML file.
+them in `[[sources]]` (see
+[`deploy/gatekeeper.toml.example`](deploy/gatekeeper.toml.example)); secrets
+come from the environment via `client_secret_env`, never from the TOML file.
 
 - `type = "google"` and `type = "github"` are presets (endpoints + scopes).
 - `type = "oidc"` works with **any** discovery-capable provider — Entra ID,
@@ -224,13 +253,37 @@ verify → login → verify; recorded in the repo history message.
 
 ## OPNsense plugin
 
-`plugin/` contains the wrapper, modeled on the `hongkongkiwi/opnsense-os-*`
-house style (same layout as `opnsense-os-rustdesk-server`): MVC pages for
-service control, base settings and user management; a configd template that
-renders the base TOML plus the admin's extra config; an rc script running the
-service as an unprivileged `authmonkey` user; and `scripts/build-pkg.sh`
-producing a `pkg create` package for the signed `opnsense-packages` catalog.
-See [plugin/README.md](plugin/README.md) and [deploy/README.md](deploy/README.md)
-for the manual path.
+[`plugin/`](plugin/) contains the `os-authmonkey` wrapper, modeled on the
+[`hongkongkiwi-home`](https://github.com/hongkongkiwi-home) `opnsense-os-*`
+house style: MVC pages for service control, base settings, and user
+management; a configd template that renders the base TOML plus the admin's
+extra config; an rc script running the service as an unprivileged `authmonkey`
+user; and [`plugin/scripts/build-pkg.sh`](plugin/scripts/build-pkg.sh)
+producing a `pkg create` package.
 
-Licensing: BSD-2-Clause, to match the upstream plugins repo rules.
+### Distribution and current install status
+
+No tagged `v*` `.pkg` release has been published yet, so `os-authmonkey` is
+**not yet live** in the `opnsense-packages` catalog. Once a `v*` `.pkg`
+release is published, it will be distributed via the unified
+[`hongkongkiwi-home/opnsense-packages`](https://github.com/hongkongkiwi-home/opnsense-packages)
+repository — bootstrap the repo on OPNsense with:
+
+```sh
+fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-home/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
+```
+
+and install `os-authmonkey` from **System → Firmware → Plugins** (or
+`pkg install os-authmonkey`).
+
+Until packaged releases are published, build from source on FreeBSD/OPNsense:
+
+- **Build the binary**: run [`scripts/build-freebsd.sh`](scripts/build-freebsd.sh)
+  on FreeBSD 14+ / OPNsense (`pkg install rust`).
+- **Build or stage the plugin package**: run
+  `AUTHMONKEY_BIN=../target/release/authmonkey sh scripts/build-pkg.sh` inside
+  `plugin/` — see [`plugin/README.md`](plugin/README.md).
+- **Manual service deploy (without plugin)**: follow
+  [`deploy/README.md`](deploy/README.md).
+
+Licensing: [BSD-2-Clause](LICENSE), to match the upstream plugins repo rules.
