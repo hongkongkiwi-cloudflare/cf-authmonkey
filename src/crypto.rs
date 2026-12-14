@@ -1,5 +1,8 @@
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
 use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -124,4 +127,60 @@ pub fn totp_verify(secret_b32: &str, code: &str, now: i64) -> bool {
         }
     }
     false
+}
+
+// ---- Ed25519 JWT (EdDSA) ----
+
+fn b64url(data: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(data)
+}
+
+fn signing_key(seed_hex: &str) -> Option<SigningKey> {
+    let seed: [u8; 32] = unhex(seed_hex)?.try_into().ok()?;
+    Some(SigningKey::from_bytes(&seed))
+}
+
+/// Key id for the JWKS entry: hex-encoded SHA-256 of the Ed25519 public key.
+pub fn jwt_kid(seed_hex: &str) -> Option<String> {
+    Some(hex(&Sha256::digest(
+        signing_key(seed_hex)?.verifying_key().as_bytes(),
+    )))
+}
+
+/// JWK `x` member: base64url of the raw 32-byte public key.
+pub fn jwt_jwk_x(seed_hex: &str) -> Option<String> {
+    Some(b64url(signing_key(seed_hex)?.verifying_key().as_bytes()))
+}
+
+/// Sign `claims` as a compact EdDSA JWT with the given hex seed.
+pub fn jwt_sign(seed_hex: &str, claims: &serde_json::Value) -> Option<String> {
+    let sk = signing_key(seed_hex)?;
+    let header = serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": jwt_kid(seed_hex)?});
+    let input = format!(
+        "{}.{}",
+        b64url(serde_json::to_vec(&header).ok()?.as_slice()),
+        b64url(serde_json::to_vec(claims).ok()?.as_slice())
+    );
+    Some(format!(
+        "{}.{}",
+        input,
+        b64url(sk.sign(input.as_bytes()).to_bytes().as_slice())
+    ))
+}
+
+/// Verify signature and shape of a compact JWT; returns the claims.
+pub fn jwt_verify(seed_hex: &str, token: &str) -> Option<serde_json::Value> {
+    let mut parts = token.split('.');
+    let h = parts.next()?;
+    let p = parts.next()?;
+    let s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let sk = signing_key(seed_hex)?;
+    let sig: [u8; 64] = URL_SAFE_NO_PAD.decode(s).ok()?.try_into().ok()?;
+    sk.verifying_key()
+        .verify(format!("{h}.{p}").as_bytes(), &Signature::from_bytes(&sig))
+        .ok()?;
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).ok()?).ok()
 }

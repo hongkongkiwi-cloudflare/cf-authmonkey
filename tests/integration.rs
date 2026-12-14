@@ -978,6 +978,30 @@ async fn oauth_issuer_flow_for_mcp_clients() {
     let refresh = tok["refresh_token"].as_str().unwrap().to_string();
     assert!(tok["expires_in"].as_i64().unwrap() > 0);
 
+    // Access tokens are Ed25519-signed JWTs; JWKS publishes the public key.
+    assert_eq!(access.split('.').count(), 3, "access token is a JWT");
+    let resp = send(&router, "GET", "/.well-known/jwks.json", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let jwks: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let key = &jwks["keys"][0];
+    assert_eq!(key["kty"], "OKP");
+    assert_eq!(key["crv"], "Ed25519");
+    assert_eq!(key["alg"], "EdDSA");
+    assert!(key["kid"].as_str().is_some());
+    assert!(key["x"].as_str().is_some());
+    let seed = store.kv_get("jwt_ed25519_seed").unwrap().unwrap();
+    let claims = crypto::jwt_verify(&seed, &access).expect("signature verifies");
+    assert_eq!(claims["sub"], "alice");
+    assert_eq!(claims["client_id"], "mcp");
+    assert_eq!(claims["iss"], "http://127.0.0.1:7272");
+    let mut tampered = access.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    assert!(crypto::jwt_verify(&seed, &tampered).is_none());
+    // Discovery advertises the JWKS.
+    let resp = send(&router, "GET", "/.well-known/openid-configuration", &[], "").await;
+    assert!(body_string(resp).await.contains("/.well-known/jwks.json"));
+
     // Introspection (Basic client auth), as an MCP server would do.
     let basic = base64::engine::general_purpose::STANDARD.encode("mcp:mcp-secret-1");
     let auth_header = format!("Basic {basic}");

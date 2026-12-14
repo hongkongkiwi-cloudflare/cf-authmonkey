@@ -58,6 +58,13 @@ ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;
 ";
 
+const SCHEMA_V5: &str = "
+CREATE TABLE IF NOT EXISTS config_kv (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+);
+";
+
 const SCHEMA_V3: &str = "
 CREATE TABLE IF NOT EXISTS linked_accounts (
     id INTEGER PRIMARY KEY,
@@ -188,6 +195,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch(SCHEMA_V4)
             .context("apply schema v4 (totp)")?;
         conn.pragma_update(None, "user_version", 4i64)
+            .context("bump user_version")?;
+    }
+    if version < 5 {
+        conn.execute_batch(SCHEMA_V5)
+            .context("apply schema v5 (config kv)")?;
+        conn.pragma_update(None, "user_version", 5i64)
             .context("bump user_version")?;
     }
     Ok(())

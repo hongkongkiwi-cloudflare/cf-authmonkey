@@ -84,6 +84,7 @@ pub fn router(app: App) -> Router {
             get(crate::issuer::authorize_get).post(crate::issuer::authorize_post),
         )
         .route("/token", post(crate::issuer::token))
+        .route("/.well-known/jwks.json", get(crate::issuer::jwks))
         .route("/introspect", post(crate::issuer::introspect))
         .route("/revoke", post(crate::issuer::revoke))
         .route("/register", post(crate::issuer::register))

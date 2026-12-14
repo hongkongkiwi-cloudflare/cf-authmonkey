@@ -227,6 +227,25 @@ impl Store {
             .filter(|s: &String| !s.is_empty()))
     }
 
+    /// Persistent key/value rows (config_kv table); holds the JWT signing seed.
+    pub fn kv_get(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row("SELECT v FROM config_kv WHERE k = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn kv_set(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO config_kv (k, v) VALUES (?1, ?2)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_user(&self, username: &str) -> Result<bool, StoreError> {
         let n = self
             .conn()

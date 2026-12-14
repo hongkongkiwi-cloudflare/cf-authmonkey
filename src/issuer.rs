@@ -73,6 +73,7 @@ pub async fn metadata(State(app): State<Arc<App>>) -> Response {
         "token_endpoint": format!("{base}/token"),
         "registration_endpoint": app.cfg.dcr_enabled().then(|| format!("{base}/register")),
         "introspection_endpoint": format!("{base}/introspect"),
+        "jwks_uri": format!("{base}/.well-known/jwks.json"),
         "revocation_endpoint": format!("{base}/revoke"),
         "scopes_supported": SUPPORTED_SCOPES,
         "response_types_supported": ["code"],
@@ -88,7 +89,49 @@ pub async fn metadata(State(app): State<Arc<App>>) -> Response {
     resp
 }
 
+/// RFC 8037-style JWKS document for the signing key.
+pub async fn jwks(State(app): State<Arc<App>>) -> Response {
+    let seed = match jwt_seed(&app) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "jwks: no signing seed");
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"keys": []}))).into_response();
+        }
+    };
+    let Some(kid) = crypto::jwt_kid(&seed) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"keys": []}))).into_response();
+    };
+    let doc = json!({
+        "keys": [{
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "use": "sig",
+            "alg": "EdDSA",
+            "kid": kid,
+            "x": crypto::jwt_jwk_x(&seed),
+        }]
+    });
+    let mut resp = Json(doc).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("public, max-age=300"),
+    );
+    resp
+}
+
 // ---- shared helpers ----
+
+const JWT_SEED_KV: &str = "jwt_ed25519_seed";
+
+/// The persisted Ed25519 seed (hex); generated once and stored in config_kv.
+pub fn jwt_seed(app: &App) -> anyhow::Result<String> {
+    if let Some(hex_seed) = app.store.kv_get(JWT_SEED_KV)? {
+        return Ok(hex_seed);
+    }
+    let seed = crypto::hex(&crypto::random_token()?);
+    app.store.kv_set(JWT_SEED_KV, &seed)?;
+    Ok(seed)
+}
 
 fn hash_token(value: &str) -> String {
     crypto::hex(&crypto::token_hash(value.as_bytes()))
@@ -225,7 +268,30 @@ fn issue_tokens(
     resource: &str,
 ) -> anyhow::Result<serde_json::Value> {
     let now = crate::now();
-    let access = crypto::hex(&crypto::random_token()?);
+    // Access tokens are Ed25519-signed JWTs; the DB row (by SHA-256) revokes them.
+    let seed = jwt_seed(app)?;
+    let sub = match user_id {
+        Some(id) => app
+            .store
+            .find_user_by_id(id)?
+            .map(|u| u.username)
+            .unwrap_or_else(|| client_id.to_string()),
+        None => client_id.to_string(),
+    };
+    let mut claims = json!({
+        "iss": app.cfg.base_url(),
+        "sub": sub,
+        "client_id": client_id,
+        "scope": scope,
+        "jti": crypto::hex(&crypto::random_token()?),
+        "iat": now,
+        "exp": now + ACCESS_TTL,
+    });
+    if !resource.is_empty() {
+        claims["resource"] = json!(resource);
+    }
+    let access =
+        crypto::jwt_sign(&seed, &claims).ok_or_else(|| anyhow::anyhow!("sign access token"))?;
     app.store.put_access_token(
         &hash_token(&access),
         user_id,
@@ -694,6 +760,11 @@ pub async fn introspect(
     let Some(token) = f.token.as_deref().filter(|t| !t.is_empty()) else {
         return Ok(Json(json!({"active": false})).into_response());
     };
+    // JWTs must carry a valid EdDSA signature (the seed rotates → old JWTs die).
+    let is_jwt = token.matches('.').count() == 2;
+    if is_jwt && crypto::jwt_verify(&jwt_seed(&app)?, token).is_none() {
+        return Ok(Json(json!({"active": false})).into_response());
+    }
     let Some(info) = app
         .store
         .find_access_token(&hash_token(token), crate::now())?
