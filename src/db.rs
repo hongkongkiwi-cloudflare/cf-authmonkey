@@ -1,0 +1,98 @@
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+
+const SCHEMA_V1: &str = "
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE groups (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE user_groups (
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    group_id INTEGER NOT NULL REFERENCES groups (id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, group_id)
+);
+CREATE TABLE sessions (
+    token_hash BLOB NOT NULL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    csrf_token TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL
+);
+CREATE INDEX idx_sessions_expiry ON sessions (expires_at);
+CREATE TABLE throttles (
+    username TEXT PRIMARY KEY,
+    fail_count INTEGER NOT NULL,
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE audit (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    username TEXT NOT NULL,
+    remote TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_audit_ts ON audit (ts);
+";
+
+/// Open (creating and migrating if needed) the SQLite store with the
+/// pragmas we rely on: WAL for concurrent readers, foreign keys on.
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(parent)
+                .with_context(|| format!("create database directory {}", parent.display()))?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create database directory {}", parent.display()))?;
+    }
+    let conn =
+        Connection::open(path).with_context(|| format!("open database {}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .context("set sqlite busy timeout")?;
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .context("enable WAL journal mode")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .context("set synchronous mode")?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .context("enable foreign keys")?;
+    migrate(&conn)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(conn)
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .context("read user_version")?;
+    if version < 1 {
+        conn.execute_batch(SCHEMA_V1).context("apply schema v1")?;
+        conn.pragma_update(None, "user_version", 1i64)
+            .context("bump user_version")?;
+    }
+    Ok(())
+}

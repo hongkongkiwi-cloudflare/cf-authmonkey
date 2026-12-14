@@ -1,0 +1,140 @@
+# gatekeeper
+
+A small self-hosted identity provider in Rust, with its own user database,
+designed to sit in front of everything on an OPNsense box.
+
+Milestone 1 (this repo) is a **forward-auth gate**: a login portal plus a
+verify endpoint that a reverse proxy calls before serving any app. Milestone 2
+adds an OIDC issuer (discovery, authorize, token, JWKS) for apps that do their
+own login. The planned [os-gatekeeper plugin](#opnsense-plugin) wraps this
+service in OPNsense GUI pages.
+
+## Why this shape
+
+Upstream OPNsense plugin rules require plugins to integrate an existing
+service available in FreeBSD ports, with a small reviewable codebase — a
+from-scratch IdP does not fit inside a plugin. It also should not live inside
+the firewall's privileged PHP stack: a login-page bug there is a firewall
+compromise. So:
+
+- the service is an ordinary standalone binary (single static Rust binary,
+  SQLite storage), runnable on the box or anywhere;
+- the plugin is a thin OPNsense wrapper (GUI pages, service control, Caddy
+  wiring) that manages the service;
+- enforcement already exists: the `os-caddy` plugin ships Forward Auth, so no
+  proxy work is needed beyond pointing it at this service.
+
+Decision log: Rust chosen (2026-12-14); own code and own user database — kept
+separate from OPNsense's `config.xml` users so firewall admins and app logins
+do not mix; scope starts with forward-auth for HTTPS apps, VPN/Wi-Fi logins
+come later through core's SSO provider hook.
+
+## Layout
+
+```
+src/main.rs      CLI entry point (tracing init, dispatch)
+src/cli.rs       serve, check, user add/passwd/rm/list
+src/config.rs    TOML + GATEKEEPER_* env config, validation
+src/db.rs        SQLite open, PRAGMAs, migrations (PRAGMA user_version)
+src/store.rs     users, groups, sessions, throttles, audit (one Mutex<Connection>)
+src/crypto.rs    Argon2id hashing, token generation, SHA-256 token digests
+src/web.rs       axum router, handlers, forward-auth contract
+templates/       askama HTML pages + stylesheet
+tests/           store and HTTP-level integration tests
+```
+
+## Quickstart (local)
+
+```sh
+cargo build
+gatekeeper check
+printf '%s\n' 'a-long-password' | gatekeeper user add alice --group admins
+gatekeeper serve                     # config from ./gatekeeper.toml + env
+```
+
+Passwords are read from stdin, one line; the CLI refuses a TTY so nothing
+echoes. `gatekeeper user list --json` emits machine-readable rows for the
+plugin's PHP layer.
+
+## Configuration
+
+File (`--config PATH`, default `./gatekeeper.toml`), overridden by
+`GATEKEEPER_*` environment variables:
+
+| key                | env                         | default                  | meaning |
+|--------------------|-----------------------------|--------------------------|---------|
+| `listen`           | `GATEKEEPER_LISTEN`         | `127.0.0.1:7272`         | bind address; keep it loopback-only |
+| `database`         | `GATEKEEPER_DATABASE`       | `gatekeeper.db`          | SQLite file (0600, parent dir 0700) |
+| `public_url`       | `GATEKEEPER_PUBLIC_URL`     | `http://127.0.0.1:7272`  | portal base URL, no path |
+| `cookie_domain`    | `GATEKEEPER_COOKIE_DOMAIN`  | unset                    | parent domain for the session cookie and redirect allow-list |
+| `session_ttl_secs` | `GATEKEEPER_SESSION_TTL_SECS` | `43200`                | absolute session lifetime (min 300) |
+| `secure_cookies`   | `GATEKEEPER_SECURE_COOKIES` | https ? true : false     | forces the `__Secure-` cookie name |
+
+## Forward-auth contract
+
+Configure Caddy (the OPNsense `os-caddy` plugin exposes exactly this):
+
+```caddyfile
+app1.example.com {
+    handle {
+        forward_auth 127.0.0.1:7272 {
+            uri /api/verify
+            copy_headers Remote-User Remote-Groups Remote-Name Remote-Email
+        }
+        reverse_proxy 192.168.10.1:8080
+    }
+}
+```
+
+- `GET /api/verify` with a valid session returns **2xx** plus `Remote-User`,
+  `Remote-Groups` (comma-separated), `Remote-Name`, `Remote-Email`.
+- Otherwise the response is copied back to the client: browser GETs get a
+  **303** to `{public_url}/login?rd=<original URL>`; API clients (non-GET
+  methods, XHR, or no `text/html` in `Accept`) get a bare **401** JSON body.
+- Unauthenticated redirects land back on `rd` only if its host equals
+  `cookie_domain` or a subdomain of it — anything else falls back to `/`, so
+  the portal cannot be used as an open redirect.
+- Never expose `listen` beyond loopback; only the proxy should reach it.
+
+## Security notes
+
+- Argon2id with OWASP parameters (19 MiB, 2 iterations, 1 lane), run under a
+  concurrency cap so parallel logins cannot exhaust the box; overloads answer
+  503 instead of counting as failures.
+- Session cookies store only a SHA-256 digest of a 256-bit random token;
+  HttpOnly, SameSite=Lax, Secure (auto by `public_url` scheme), parent-domain
+  scoped so every app behind the gate shares the session.
+- Login: double-submit CSRF token, Origin check, per-account lockout with
+  exponential backoff (5 failures, 15 s doubling, 15 min cap), dummy hash
+  verification for unknown users so timing does not reveal account existence.
+- Disabled users fail closed, including mid-session.
+- Pages: strict CSP (`default-src 'none'`, no JS), nosniff, DENY frames,
+  no-referrer; `no-store` on everything authenticated.
+- Audit table records login success/failure (with lockout and disabled-user
+  detail), and logout.
+
+Known gaps, deliberately out of milestone 1: per-app authorization policies
+(host → group rules), OIDC issuer, MFA/WebAuthn, audit pruning, password
+reset flows, admin web UI (the OPNsense plugin pages will cover it).
+
+## Tests and checks
+
+```sh
+cargo test     # store + HTTP integration tests (tower oneshot, no network)
+cargo clippy   # clean
+cargo fmt      # formatted
+```
+
+A live smoke pass: serve against a temp database, create a user, and walk
+verify → login → verify; recorded in the repo history message.
+
+## OPNsense plugin
+
+Planned next step, modeled on the `www/caddy` plugin layout:
+`os-gatekeeper` with MVC pages (users, groups, settings), a configd template,
+an rc.d script, and pre-filled Caddy forward-auth wiring; later an
+`OPNsense\Auth\SSOProviders` class so VPN and captive portal can authenticate
+through this IdP. The Rust binary itself belongs in a FreeBSD port
+(`USES= cargo`) built outside the box; the plugin then depends on that port.
+
+Licensing: BSD-2-Clause, to match the upstream plugins repo rules.
