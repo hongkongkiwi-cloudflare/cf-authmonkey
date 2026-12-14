@@ -5,7 +5,7 @@
 BIN=/usr/local/bin/authmonkey
 CONFIG=/usr/local/etc/authmonkey/authmonkey.toml
 PIDFILE=/var/run/os_authmonkey.pid
-RC=/etc/rc.d/os_authmonkey
+RC=/usr/local/etc/rc.d/os_authmonkey
 
 reload_template() {
     if [ -x /usr/local/sbin/configctl ]; then
