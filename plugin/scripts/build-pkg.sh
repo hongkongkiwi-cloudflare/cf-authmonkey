@@ -13,7 +13,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEFAULT_ABI="$(pkg config ABI 2>/dev/null || echo FreeBSD:15:amd64)"
 ABI="${GATEKEEPER_ABI:-${DEFAULT_ABI}}"
 DEFAULT_VERSION="$(awk -F= '/^PLUGIN_VERSION/ {gsub(/[ \t]/, "", $2); print $2; exit}' "$REPO_ROOT/Makefile" 2>/dev/null || echo 0.2.0)"
-VERSION="${GATEKEEPER_PLUGIN_VERSION:-${DEFAULT_VERSION:-0.2.0}}"
+VERSION="${GATEKEEPER_PLUGIN_VERSION:-${DEFAULT_VERSION:-0.3.0}}"
 STAGE="$REPO_ROOT/dist/pkg-stage"
 OUT_DIR="$REPO_ROOT/dist"
 

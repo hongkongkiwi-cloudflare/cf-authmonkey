@@ -18,7 +18,7 @@
             </div>
         </div>
         <div class="alert alert-info" role="alert" style="margin-top:10px">
-            {{ lang._('External login providers ([[sources]]) and per-app group rules ([[policies]]) live in the "Extra config (TOML)" field. Client secrets are read from /etc/rc.conf.d/gatekeeper_secrets via client_secret_env. All apps must be subdomains of the cookie domain.') }}
+            {{ lang._('Extra config (TOML) is where [[sources]] (Google/GitHub/OIDC logins), [[clients]] (MCP servers and apps allowed to use this IdP, with allow_introspect for token validation), [[policies]] (per-app group rules), and [smtp] + magic_links (email sign-in links) go. Client and SMTP secrets are read from /etc/rc.conf.d/gatekeeper_secrets via *_env keys. Users manage their own password, sessions and authorized apps at /account; all apps must be subdomains of the cookie domain.') }}
         </div>
     </div>
 

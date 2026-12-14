@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}Your account{% endblock %}
+{% block content %}
+<h1>Your account</h1>
+<p><strong>{{ username }}</strong>{% if !display.is_empty() %} · {{ display }}{% endif %}</p>
+{% if !email.is_empty() %}<p class="muted">{{ email }}</p>{% endif %}
+{% if !groups.is_empty() %}<p class="muted">Groups: {% for g in groups %}{{ g }}{% if !loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+
+<h2>Authorized applications</h2>
+{% if apps.is_empty() %}
+<p class="muted">Nothing is authorized to use your account.</p>
+{% else %}
+<table class="table">
+  <thead><tr><th>Application</th><th>Scopes</th><th></th></tr></thead>
+  <tbody>
+  {% for a in apps %}
+    <tr>
+      <td>{{ a.name }}</td>
+      <td class="muted">{{ a.scopes }}</td>
+      <td>
+        <form method="post" action="/account/apps/revoke">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="client_id" value="{{ a.client_id }}">
+          <button type="submit" class="secondary small">Revoke</button>
+        </form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<h2>Linked sign-in identities</h2>
+{% if links.is_empty() %}
+<p class="muted">No external identity providers linked.</p>
+{% else %}
+<ul>
+{% for l in links %}
+  <li>{{ l.source }} <span class="muted">({{ l.email }})</span>
+    <form method="post" action="/account/identities/unlink" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="source" value="{{ l.source }}">
+      <button type="submit" class="secondary small">Unlink</button>
+    </form>
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+
+<h2>Active sessions</h2>
+<table class="table">
+  <thead><tr><th>Session</th><th>Last activity</th><th></th></tr></thead>
+  <tbody>
+  {% for s in sessions %}
+    <tr>
+      <td><code>{{ s.sid }}</code>{% if s.current %} <span class="muted">(this one)</span>{% endif %}</td>
+      <td class="muted">{{ s.seen }}</td>
+      <td>
+        {% if !s.current %}
+        <form method="post" action="/account/sessions/revoke">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="sid" value="{{ s.sid }}">
+          <button type="submit" class="secondary small">Sign out</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<form method="post" action="/account/sessions/revoke-others">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="secondary small">Sign out every other session</button>
+</form>
+
+<h2>Change password</h2>
+<form method="post" action="/account/password">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="current">Current password</label>
+  <input id="current" type="password" name="current" autocomplete="current-password" required>
+  <label for="next">New password</label>
+  <input id="next" type="password" name="new" autocomplete="new-password" minlength="8" required>
+  <button type="submit">Update password</button>
+</form>
+<p class="muted small"><a href="/logout">Sign out</a></p>
+{% endblock %}

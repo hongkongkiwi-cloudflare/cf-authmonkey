@@ -34,6 +34,17 @@ pub struct Config {
     /// Audit rows older than this are pruned on login. 0 keeps forever.
     #[serde(default = "default_audit_retention")]
     pub audit_retention_days: u64,
+    /// OAuth/OIDC clients (MCP servers, apps) pinned in config, synced into
+    /// the database at startup. Secrets come from the environment.
+    #[serde(default)]
+    pub clients: Vec<OAuthClient>,
+    /// Mail relay for magic-link sign-in. `mode = "none"` disables sending.
+    pub smtp: Option<SmtpConfig>,
+    /// Offer "email me a sign-in link" (needs a working smtp relay).
+    pub magic_links: Option<bool>,
+    /// RFC 7591 dynamic client registration, needed by MCP clients that
+    /// self-register. Default true.
+    pub dynamic_registration: Option<bool>,
 }
 
 fn is_slug(s: &str) -> bool {
@@ -45,6 +56,38 @@ fn is_slug(s: &str) -> bool {
 
 fn default_audit_retention() -> u64 {
     90
+}
+
+/// A statically registered OAuth/OIDC client: one of our MCP servers, a CLI
+/// tool, another web app.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthClient {
+    pub id: String,
+    pub name: String,
+    /// Environment variable holding the client secret. Absent = public
+    /// client (no secret; PKCE is still required).
+    pub secret_env: Option<String>,
+    pub redirect_uris: Vec<String>,
+    /// Scopes this client may request; default "mcp".
+    pub scopes: Option<Vec<String>>,
+    pub allow_client_credentials: Option<bool>,
+    /// May call /introspect (set on resource servers such as MCP servers).
+    pub allow_introspect: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmtpConfig {
+    pub host: String,
+    pub port: u16,
+    /// e.g. "Gatekeeper <auth@example.com>"
+    pub from: String,
+    pub username: Option<String>,
+    pub password_env: Option<String>,
+    /// `tls` (465-style), `starttls` (587-style) or `plain` (local relay).
+    pub mode: Option<String>,
+    /// Write sign-in links to the audit log instead of sending mail. For
+    /// tests and first setup only; the daemon warns loudly when set.
+    pub dev_echo: Option<bool>,
 }
 
 /// An external login provider ("source", in Authentik terminology).
@@ -90,6 +133,10 @@ impl Default for Config {
             sources: Vec::new(),
             policies: Vec::new(),
             audit_retention_days: default_audit_retention(),
+            clients: Vec::new(),
+            smtp: None,
+            magic_links: None,
+            dynamic_registration: None,
         }
     }
 }
@@ -161,6 +208,41 @@ impl Config {
                 anyhow::bail!("policy for {} needs at least one group", p.host);
             }
         }
+        for c in &self.clients {
+            if !is_slug(&c.id) {
+                anyhow::bail!("client id must be 1-32 chars of [a-z0-9-]: {:?}", c.id);
+            }
+            if c.name.trim().is_empty() {
+                anyhow::bail!("client {} needs a name", c.id);
+            }
+            if c.redirect_uris.is_empty() {
+                anyhow::bail!("client {} needs at least one redirect_uri", c.id);
+            }
+            for uri in &c.redirect_uris {
+                let loopback =
+                    uri.starts_with("http://localhost") || uri.starts_with("http://127.0.0.1");
+                if !uri.starts_with("https://") && !loopback {
+                    anyhow::bail!(
+                        "client {} redirect_uri must be https (or loopback http): {uri}",
+                        c.id
+                    );
+                }
+            }
+        }
+        if let Some(smtp) = &self.smtp {
+            if smtp.host.trim().is_empty() && smtp.mode.as_deref() != Some("none") {
+                anyhow::bail!("smtp.host is required");
+            }
+            if !matches!(
+                smtp.mode.as_deref().unwrap_or("plain"),
+                "tls" | "starttls" | "plain" | "none"
+            ) {
+                anyhow::bail!("smtp.mode must be tls, starttls, plain or none");
+            }
+            if smtp.from.trim().is_empty() {
+                anyhow::bail!("smtp.from is required");
+            }
+        }
         Ok(())
     }
 
@@ -172,6 +254,18 @@ impl Config {
     pub fn policy_for(&self, host: &str) -> Option<&Policy> {
         let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
         self.policies.iter().find(|p| p.host == host)
+    }
+
+    pub fn magic_enabled(&self) -> bool {
+        self.magic_links.unwrap_or(false)
+            && self
+                .smtp
+                .as_ref()
+                .is_some_and(|s| s.mode.as_deref() != Some("none"))
+    }
+
+    pub fn dcr_enabled(&self) -> bool {
+        self.dynamic_registration.unwrap_or(true)
     }
 
     /// Base URL without a trailing slash, for building login redirects.

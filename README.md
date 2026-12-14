@@ -151,6 +151,66 @@ Unlisted hosts only require a valid session. Port suffixes on
 `X-Forwarded-Host` are ignored; the check runs inside `verify`, so it holds
 for every request through Caddy.
 
+## Identity model (better-auth parity)
+
+| capability | status |
+|---|---|
+| username/password | yes (Argon2id, lockout, CSRF, Origin check) |
+| email/password (e-mail as identifier) | yes |
+| Google / GitHub / any OIDC IdP | yes (`[[sources]]`) |
+| magic-link e-mail login | yes (`magic_links` + `[smtp]`, single-use, 15 min) |
+| self-service portal | yes (`/account`: password, sessions, authorized apps, linked identities) |
+| OAuth 2.1 / OIDC authorization server | yes (for MCP and any OAuth client) |
+| dynamic client registration (RFC 7591) | yes |
+| refresh-token rotation + reuse detection | yes |
+| TOTP / 2FA, passkeys, email OTP codes | **not yet** (open) |
+
+## OAuth/OIDC authorization server (the MCP story)
+
+Gatekeeper is the single identity provider for everything on the box,
+including MCP servers hosted by the other plugins:
+
+- `GET /.well-known/oauth-authorization-server` (and `/openid-configuration`)
+  publishes authorization/token/registration/introspection/revocation
+  endpoints, `code_challenge_methods_supported: ["S256"]` (MCP clients refuse
+  servers without this), and supported scopes.
+- `GET/POST /authorize` shows the consent screen — "Authorize <app> on your
+  account?" — and returns a code bound to the PKCE challenge. Consent is
+  remembered per user+client until revoked.
+- `POST /token` implements `authorization_code` (PKCE enforced), `refresh_token`
+  (rotating, with reuse detection that revokes the whole family) and
+  `client_credentials` for confidential clients.
+- `POST /register` is RFC 7591 dynamic client registration (`gk-…` ids), which
+  is how MCP clients self-register. Disable with `dynamic_registration = false`.
+- `POST /introspect` (RFC 7662) lets resource servers — your MCP servers —
+  validate bearer tokens with their client credentials. Set
+  `allow_introspect = true` on those clients.
+- `POST /revoke` (RFC 7009) revokes a token or its whole family.
+
+MCP server integration sketch (any language, from the MCP plugin):
+
+```sh
+curl -s -u mcp-files:$SECRET -d "token=$BEARER" https://auth.example.com/introspect
+# -> {"active":true,"sub":"andy","scope":"mcp","client_id":"gk-…","exp":…}
+```
+
+Access tokens are opaque random values stored as SHA-256 digests; the
+introspection call above is the only way to validate them (no JWT/JWKS yet —
+introspection is what the MCP authorization spec expects from resource
+servers anyway).
+
+## Self-service portal
+
+`/account` (session required) shows profile, groups and:
+
+- change your own password (current password verified; other sessions are
+  signed out on success),
+- list and sign out sessions (individually or everywhere),
+- list authorized applications and revoke them (this deletes the consent and
+  all tokens for that user+client),
+- unlink external identities (refused while the account has no local
+  password, so you cannot lock yourself out).
+
 ## Tests and checks
 
 ```sh

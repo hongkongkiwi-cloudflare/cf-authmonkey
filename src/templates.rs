@@ -6,6 +6,32 @@ pub struct SourceLink<'a> {
     pub label: &'a str,
 }
 
+/// One scope line on the consent screen.
+pub struct ScopeView<'a> {
+    pub name: &'a str,
+    pub desc: &'a str,
+}
+
+/// A browser session row in the self-service portal.
+pub struct SessView<'a> {
+    pub sid: &'a str,
+    pub seen: &'a str,
+    pub current: bool,
+}
+
+/// An authorized application (client) in the self-service portal.
+pub struct AppView<'a> {
+    pub client_id: &'a str,
+    pub name: &'a str,
+    pub scopes: &'a str,
+}
+
+/// A linked external identity in the self-service portal.
+pub struct LinkView<'a> {
+    pub source: &'a str,
+    pub email: &'a str,
+}
+
 /// Sign-in form. `error` is empty when there is nothing to report;
 /// `retry_secs` is nonzero while the account is locked out.
 #[derive(Template)]
@@ -18,6 +44,7 @@ pub struct LoginTpl<'a> {
     pub error: &'a str,
     pub retry_secs: u64,
     pub sources: &'a [SourceLink<'a>],
+    pub magic_enabled: bool,
 }
 
 #[derive(Template)]
@@ -42,4 +69,42 @@ pub struct SignedOutTpl;
 #[template(path = "home.html")]
 pub struct HomeTpl<'a> {
     pub username: &'a str,
+}
+
+/// "Authorize <app> on your account?" — the MCP/consent screen.
+#[derive(Template)]
+#[template(path = "consent.html")]
+pub struct ConsentTpl<'a> {
+    pub client_name: &'a str,
+    pub scopes: &'a [ScopeView<'a>],
+    pub csrf: &'a str,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub scope: &'a str,
+    pub state: &'a str,
+    pub challenge: &'a str,
+    pub method: &'a str,
+    pub resource: &'a str,
+}
+
+/// Self-service portal.
+#[derive(Template)]
+#[template(path = "account.html")]
+pub struct AccountTpl<'a> {
+    pub username: &'a str,
+    pub display: &'a str,
+    pub email: &'a str,
+    pub groups: &'a [String],
+    pub sessions: &'a [SessView<'a>],
+    pub apps: &'a [AppView<'a>],
+    pub links: &'a [LinkView<'a>],
+    pub csrf: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "magic.html")]
+pub struct MagicTpl<'a> {
+    pub csrf: &'a str,
+    pub rd: &'a str,
+    pub rd_enc: &'a str,
 }

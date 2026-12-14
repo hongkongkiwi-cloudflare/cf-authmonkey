@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Email me a sign-in link{% endblock %}
+{% block content %}
+<h1>Email me a sign-in link</h1>
+<p class="muted">We will send a one-time link to your address. It expires in 15 minutes.</p>
+<form method="post" action="/login/magic">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="rd" value="{{ rd }}">
+  <label for="email">Email address</label>
+  <input id="email" type="email" name="email" autocomplete="email" required autofocus>
+  <button type="submit">Send link</button>
+</form>
+<p class="muted small"><a href="/login">Back to sign in</a></p>
+{% endblock %}

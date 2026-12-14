@@ -53,3 +53,30 @@ audit_retention_days = 90
 #[[policies]]
 #host = "admin.example.com"
 #groups = ["admins"]
+
+# ---- OAuth/OIDC authorization server (MCP clients, apps) -------------------
+# Secret env vars live in /etc/rc.conf.d/gatekeeper_secrets.
+# MCP servers register a client to validate tokens via /introspect; MCP
+# clients self-register via /register (dynamic registration, on by default).
+#
+#[[clients]]
+#id = "mcp-files"
+#name = "Files MCP Server"
+#secret_env = "GATEKEEPER_MCP_FILES_SECRET"
+#redirect_uris = ["http://127.0.0.1:9911/callback"]
+#scopes = ["mcp"]
+#allow_introspect = true          # this server validates tokens
+#allow_client_credentials = false
+
+# ---- Mail relay + magic-link sign-in --------------------------------------
+#
+#[smtp]
+#host = "127.0.0.1"
+#port = 25
+#from = "Gatekeeper <auth@example.com>"
+#mode = "plain"                   # plain (local relay) | starttls | tls | none
+#username = ""                    # optional
+#password_env = "GATEKEEPER_SMTP_PASSWORD"   # optional
+#dev_echo = false                 # true: write links to the audit log only
+#
+#magic_links = true

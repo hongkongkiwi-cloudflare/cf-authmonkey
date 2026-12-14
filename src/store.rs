@@ -36,6 +36,7 @@ pub struct UserAuth {
 
 #[derive(Debug, Clone)]
 pub struct SessionUser {
+    pub id: i64,
     pub username: String,
     pub display_name: String,
     pub email: String,
@@ -265,24 +266,22 @@ impl Store {
         let conn = self.conn();
         let row = conn
             .query_row(
-                "SELECT s.user_id, u.username, u.display_name, u.email
+                "SELECT u.id, u.username, u.display_name, u.email
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.enabled = 1",
                 params![token_hash.to_vec(), now],
                 |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        SessionUser {
-                            username: r.get(1)?,
-                            display_name: r.get(2)?,
-                            email: r.get(3)?,
-                            groups: Vec::new(),
-                        },
-                    ))
+                    Ok(SessionUser {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        display_name: r.get(2)?,
+                        email: r.get(3)?,
+                        groups: Vec::new(),
+                    })
                 },
             )
             .optional()?;
-        let Some((user_id, mut user)) = row else {
+        let Some(mut user) = row else {
             return Ok(None);
         };
         let mut g = conn.prepare(
@@ -290,7 +289,7 @@ impl Store {
              JOIN groups g ON g.id = ug.group_id
              WHERE ug.user_id = ?1 ORDER BY g.name",
         )?;
-        let mut git = g.query(params![user_id])?;
+        let mut git = g.query(params![user.id])?;
         while let Some(gr) = git.next()? {
             user.groups.push(gr.get::<_, String>(0)?);
         }
@@ -474,4 +473,505 @@ impl Store {
         )?;
         Ok(())
     }
+
+    // ---- OAuth issuer: clients, consents, codes, tokens, magic links ----
+
+    pub fn upsert_client(&self, c: &Client) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO oauth_clients (id, name, secret_hash, redirect_uris, scopes,
+                allow_client_credentials, allow_introspect, source, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = ?2, secret_hash = ?3, redirect_uris = ?4, scopes = ?5,
+                allow_client_credentials = ?6, allow_introspect = ?7",
+            params![
+                c.id,
+                c.name,
+                c.secret_hash,
+                serde_json::to_string(&c.redirect_uris).map_err(anyhow::Error::from)?,
+                c.scopes.join(","),
+                c.allow_client_credentials as i64,
+                c.allow_introspect as i64,
+                c.source,
+                crate::now(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_client(&self, id: &str) -> Result<Option<Client>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, name, secret_hash, redirect_uris, scopes,
+                        allow_client_credentials, allow_introspect, source
+                 FROM oauth_clients WHERE id = ?1",
+                params![id],
+                |r| {
+                    let uris: String = r.get(3)?;
+                    let scopes: String = r.get(4)?;
+                    Ok(Client {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        secret_hash: r.get(2)?,
+                        redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
+                        scopes: scopes
+                            .split(',')
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                        allow_client_credentials: r.get::<_, i64>(5)? != 0,
+                        allow_introspect: r.get::<_, i64>(6)? != 0,
+                        source: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn consent_granted(
+        &self,
+        user_id: i64,
+        client_id: &str,
+        scopes: &[String],
+    ) -> Result<bool, StoreError> {
+        let stored: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT scopes FROM consents WHERE user_id = ?1 AND client_id = ?2",
+                params![user_id, client_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        let have: Vec<String> = stored.split(',').map(str::to_owned).collect();
+        Ok(scopes.iter().all(|s| have.iter().any(|h| h == s)))
+    }
+
+    pub fn grant_consent(
+        &self,
+        user_id: i64,
+        client_id: &str,
+        scopes: &[String],
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO consents (user_id, client_id, scopes, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id, client_id) DO UPDATE SET scopes = ?3",
+            params![user_id, client_id, scopes.join(","), crate::now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_consent(&self, user_id: i64, client_id: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM consents WHERE user_id = ?1 AND client_id = ?2",
+            params![user_id, client_id],
+        )?;
+        self.revoke_client_tokens(user_id, client_id)?;
+        Ok(())
+    }
+
+    pub fn list_consents(&self, user_id: i64) -> Result<Vec<(String, String, String)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT c.client_id, cl.name, c.scopes FROM consents c
+             JOIN oauth_clients cl ON cl.id = c.client_id
+             WHERE c.user_id = ?1 ORDER BY c.created_at",
+        )?;
+        let mut rows = Vec::new();
+        let mut it = stmt.query(params![user_id])?;
+        while let Some(r) = it.next()? {
+            rows.push((r.get(0)?, r.get(1)?, r.get(2)?));
+        }
+        Ok(rows)
+    }
+
+    pub fn list_links(&self, user_id: i64) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT source, email FROM linked_accounts WHERE user_id = ?1 ORDER BY source",
+        )?;
+        let mut rows = Vec::new();
+        let mut it = stmt.query(params![user_id])?;
+        while let Some(r) = it.next()? {
+            rows.push((r.get(0)?, r.get(1)?));
+        }
+        Ok(rows)
+    }
+
+    pub fn unlink_identity(&self, user_id: i64, source: &str) -> Result<bool, StoreError> {
+        let n = self.conn().execute(
+            "DELETE FROM linked_accounts WHERE user_id = ?1 AND source = ?2",
+            params![user_id, source],
+        )?;
+        Ok(n > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_code(
+        &self,
+        code_hash: &str,
+        user_id: i64,
+        client_id: &str,
+        redirect_uri: &str,
+        scope: &str,
+        challenge: &str,
+        resource: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO authorization_codes (code_hash, user_id, client_id, redirect_uri, scope,
+                code_challenge, resource, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                code_hash,
+                user_id,
+                client_id,
+                redirect_uri,
+                scope,
+                challenge,
+                resource,
+                now + 300
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Single-use: consumed rows are deleted.
+    pub fn consume_code(&self, code_hash: &str, now: i64) -> Result<Option<CodeGrant>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "DELETE FROM authorization_codes WHERE code_hash = ?1 AND expires_at > ?2
+                 RETURNING user_id, client_id, redirect_uri, scope, code_challenge, resource",
+                params![code_hash, now],
+                |r| {
+                    Ok(CodeGrant {
+                        user_id: r.get(0)?,
+                        client_id: r.get(1)?,
+                        redirect_uri: r.get(2)?,
+                        scope: r.get(3)?,
+                        code_challenge: r.get(4)?,
+                        resource: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_access_token(
+        &self,
+        hash: &str,
+        user_id: Option<i64>,
+        client_id: &str,
+        scope: &str,
+        resource: &str,
+        now: i64,
+        ttl: i64,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO access_tokens (token_hash, user_id, client_id, scope, resource, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![hash, user_id, client_id, scope, resource, now, now + ttl],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_access_token(&self, hash: &str, now: i64) -> Result<Option<TokenInfo>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT t.client_id, t.scope, t.resource, t.expires_at, t.user_id, u.username
+                 FROM access_tokens t LEFT JOIN users u ON u.id = t.user_id
+                 WHERE t.token_hash = ?1 AND t.expires_at > ?2",
+                params![hash, now],
+                |r| {
+                    Ok(TokenInfo {
+                        client_id: r.get(0)?,
+                        scope: r.get(1)?,
+                        resource: r.get(2)?,
+                        expires_at: r.get(3)?,
+                        user_id: r.get(4)?,
+                        username: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn delete_access_token(&self, hash: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM access_tokens WHERE token_hash = ?1",
+            params![hash],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_refresh_token(
+        &self,
+        hash: &str,
+        user_id: i64,
+        client_id: &str,
+        scope: &str,
+        resource: &str,
+        now: i64,
+        ttl: i64,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO refresh_tokens (token_hash, user_id, client_id, scope, resource, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![hash, user_id, client_id, scope, resource, now, now + ttl],
+        )?;
+        Ok(())
+    }
+
+    /// Rotation with reuse detection: a second use of a rotated token kills
+    /// every token for that user+client.
+    pub fn use_refresh_token(&self, hash: &str, now: i64) -> Result<RefreshOutcome, StoreError> {
+        let conn = self.conn();
+        let row: Option<(i64, String, String, String, i64, i64)> = conn
+            .query_row(
+                "SELECT user_id, client_id, scope, resource, expires_at, used
+                 FROM refresh_tokens WHERE token_hash = ?1",
+                params![hash],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((user_id, client_id, scope, resource, expires_at, used)) = row else {
+            return Ok(RefreshOutcome::Invalid);
+        };
+        if expires_at <= now {
+            conn.execute(
+                "DELETE FROM refresh_tokens WHERE token_hash = ?1",
+                params![hash],
+            )?;
+            return Ok(RefreshOutcome::Invalid);
+        }
+        if used == 1 {
+            conn.execute(
+                "DELETE FROM refresh_tokens WHERE user_id = ?1 AND client_id = ?2",
+                params![user_id, client_id],
+            )?;
+            conn.execute(
+                "DELETE FROM access_tokens WHERE user_id = ?1 AND client_id = ?2",
+                params![user_id, client_id],
+            )?;
+            return Ok(RefreshOutcome::Reused);
+        }
+        conn.execute(
+            "UPDATE refresh_tokens SET used = 1 WHERE token_hash = ?1",
+            params![hash],
+        )?;
+        Ok(RefreshOutcome::Valid(RefreshData {
+            user_id,
+            client_id,
+            scope,
+            resource,
+        }))
+    }
+
+    pub fn revoke_client_tokens(&self, user_id: i64, client_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn();
+        Self::revoke_client_tokens_conn(&conn, user_id, client_id)
+    }
+
+    fn revoke_client_tokens_conn(
+        conn: &Connection,
+        user_id: i64,
+        client_id: &str,
+    ) -> Result<(), StoreError> {
+        conn.execute(
+            "DELETE FROM refresh_tokens WHERE user_id = ?1 AND client_id = ?2",
+            params![user_id, client_id],
+        )?;
+        conn.execute(
+            "DELETE FROM access_tokens WHERE user_id = ?1 AND client_id = ?2",
+            params![user_id, client_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_by_refresh(&self, hash: &str) -> Result<(), StoreError> {
+        let conn = self.conn();
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT user_id, client_id FROM refresh_tokens WHERE token_hash = ?1",
+                params![hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((user_id, client_id)) = row {
+            conn.execute(
+                "DELETE FROM refresh_tokens WHERE token_hash = ?1",
+                params![hash],
+            )?;
+            Self::revoke_client_tokens_conn(&conn, user_id, &client_id)?;
+        } else {
+            drop(conn);
+            self.delete_access_token(hash)?;
+        }
+        Ok(())
+    }
+
+    pub fn put_magic_link(
+        &self,
+        hash: &str,
+        email: &str,
+        rd: &str,
+        now: i64,
+        ttl: i64,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO magic_links (token_hash, email, rd, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![hash, email, rd, now, now + ttl],
+        )?;
+        Ok(())
+    }
+
+    pub fn take_magic_link(
+        &self,
+        hash: &str,
+        now: i64,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "DELETE FROM magic_links WHERE token_hash = ?1 AND expires_at > ?2 RETURNING email, rd",
+                params![hash, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn count_magic_links(&self, email: &str, since: i64) -> Result<i64, StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM magic_links WHERE email = ?1 AND created_at > ?2",
+            params![email, since],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn list_user_sessions(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<(String, i64, i64, i64)>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT substr(hex(token_hash), 1, 12), created_at, last_seen_at, expires_at
+             FROM sessions WHERE user_id = ?1 ORDER BY last_seen_at DESC",
+        )?;
+        let mut rows = Vec::new();
+        let mut it = stmt.query(params![user_id])?;
+        while let Some(r) = it.next()? {
+            rows.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+        }
+        Ok(rows)
+    }
+
+    pub fn delete_session_by_prefix(&self, user_id: i64, prefix: &str) -> Result<bool, StoreError> {
+        let n = self.conn().execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND substr(hex(token_hash), 1, 12) = ?2",
+            params![user_id, prefix],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_other_sessions(&self, user_id: i64, keep_hash: &[u8]) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+            params![user_id, keep_hash.to_vec()],
+        )?;
+        Ok(())
+    }
+
+    pub fn purge_oauth(&self, now: i64) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM authorization_codes WHERE expires_at < ?1",
+            params![now],
+        )?;
+        conn.execute(
+            "DELETE FROM access_tokens WHERE expires_at < ?1",
+            params![now],
+        )?;
+        conn.execute(
+            "DELETE FROM refresh_tokens WHERE expires_at < ?1",
+            params![now],
+        )?;
+        conn.execute(
+            "DELETE FROM magic_links WHERE expires_at < ?1",
+            params![now],
+        )?;
+        Ok(())
+    }
+
+    /// Latest audit row for an event: (ts, username, detail).
+    pub fn latest_audit(&self, event: &str) -> Result<Option<(i64, String, String)>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT ts, username, detail FROM audit WHERE event = ?1 ORDER BY id DESC LIMIT 1",
+                params![event],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+}
+
+/// A registered OAuth client (config-pinned or dynamically registered).
+#[derive(Debug, Clone)]
+pub struct Client {
+    pub id: String,
+    pub name: String,
+    /// SHA-256 of the secret; empty = public client.
+    pub secret_hash: String,
+    pub redirect_uris: Vec<String>,
+    pub scopes: Vec<String>,
+    pub allow_client_credentials: bool,
+    pub allow_introspect: bool,
+    pub source: String,
+}
+
+pub struct CodeGrant {
+    pub user_id: i64,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub scope: String,
+    pub code_challenge: String,
+    pub resource: String,
+}
+
+pub struct TokenInfo {
+    pub client_id: String,
+    pub scope: String,
+    pub resource: String,
+    pub expires_at: i64,
+    pub user_id: Option<i64>,
+    pub username: Option<String>,
+}
+
+pub enum RefreshOutcome {
+    Valid(RefreshData),
+    Reused,
+    Invalid,
+}
+
+pub struct RefreshData {
+    pub user_id: i64,
+    pub client_id: String,
+    pub scope: String,
+    pub resource: String,
 }

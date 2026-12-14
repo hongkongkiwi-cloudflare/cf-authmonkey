@@ -2,11 +2,13 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use base64::Engine as _;
 use gatekeeper::config::Config;
 use gatekeeper::crypto;
 use gatekeeper::store::{Store, StoreError};
 use gatekeeper::web;
 use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 fn test_config(dir: &std::path::Path) -> Config {
@@ -20,6 +22,7 @@ fn test_config(dir: &std::path::Path) -> Config {
         sources: Vec::new(),
         policies: Vec::new(),
         audit_retention_days: 90,
+        ..Config::default()
     }
 }
 
@@ -649,4 +652,345 @@ async fn oauth_oidc_login_flow() {
     let resp = send(&router, "GET", &cb2, &[("cookie", oc2.as_str())], "").await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(store.list_users().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn oauth_issuer_flow_for_mcp_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.clients = vec![gatekeeper::config::OAuthClient {
+        id: "mcp".into(),
+        name: "Test MCP Server".into(),
+        secret_env: Some("GK_TEST_MCP_SECRET".into()),
+        redirect_uris: vec!["https://mcp.example.com/cb".into()],
+        scopes: None,
+        allow_client_credentials: Some(false),
+        allow_introspect: Some(true),
+    }];
+    unsafe {
+        std::env::set_var("GK_TEST_MCP_SECRET", "mcp-secret-1");
+    }
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    let token = crypto::random_token().unwrap();
+    let token_hash = crypto::token_hash(&token);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(alice.id, &token_hash, gatekeeper::now(), 3600)
+        .unwrap();
+    let cookie = format!("gk_session={}", crypto::hex(&token));
+
+    // MCP clients refuse servers whose metadata lacks PKCE support.
+    let resp = send(
+        &router,
+        "GET",
+        "/.well-known/oauth-authorization-server",
+        &[],
+        "",
+    )
+    .await;
+    let meta = body_string(resp).await;
+    assert!(meta.contains("code_challenge_methods_supported"));
+    assert!(meta.contains("S256"));
+    assert!(meta.contains("registration_endpoint"));
+
+    // RFC 7591 dynamic client registration (what MCP clients do).
+    let resp = send(
+        &router,
+        "POST",
+        "/register",
+        &[("content-type", "application/json")],
+        r#"{"redirect_uris":["http://127.0.0.1:9911/cb"],"client_name":"DCR app","token_endpoint_auth_method":"none"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dcr = body_string(resp).await;
+    assert!(dcr.contains("gk-"), "dcr={dcr}");
+
+    let verifier = "a".repeat(64);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+    let authorize_url = format!(
+        "/authorize?client_id=mcp&redirect_uri=https%3A%2F%2Fmcp.example.com%2Fcb&response_type=code&scope=mcp&state=st1&code_challenge={challenge}&code_challenge_method=S256"
+    );
+
+    // No session -> login, then consent screen.
+    let resp = send(&router, "GET", &authorize_url, &[], "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        resp.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("/login?rd=")
+    );
+
+    let resp = send(
+        &router,
+        "GET",
+        &authorize_url,
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let consent = body_string(resp).await;
+    assert!(consent.contains("Test MCP Server"));
+    let csrf = hidden_csrf(&consent);
+
+    // Allow -> redirect back with a code.
+    let form = format!(
+        "csrf={csrf}&client_id=mcp&redirect_uri=https%3A%2F%2Fmcp.example.com%2Fcb&scope=mcp&state=st1&code_challenge={challenge}&code_challenge_method=S256&decision=allow"
+    );
+    let resp = send(
+        &router,
+        "POST",
+        "/authorize",
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let loc = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        loc.starts_with("https://mcp.example.com/cb?code="),
+        "loc={loc}"
+    );
+    assert!(loc.contains("state=st1"));
+    let code = loc
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Code exchange with PKCE.
+    let form = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fmcp.example.com%2Fcb&client_id=mcp&client_secret=mcp-secret-1&code_verifier={verifier}"
+    );
+    let resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tok: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let access = tok["access_token"].as_str().unwrap().to_string();
+    let refresh = tok["refresh_token"].as_str().unwrap().to_string();
+    assert!(tok["expires_in"].as_i64().unwrap() > 0);
+
+    // Introspection (Basic client auth), as an MCP server would do.
+    let basic = base64::engine::general_purpose::STANDARD.encode("mcp:mcp-secret-1");
+    let auth_header = format!("Basic {basic}");
+    let resp = send(
+        &router,
+        "POST",
+        "/introspect",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("authorization", auth_header.as_str()),
+        ],
+        &format!("token={access}"),
+    )
+    .await;
+    let body = body_string(resp).await;
+    assert!(body.contains("\"active\":true"), "body={body}");
+    assert!(body.contains("\"sub\":\"alice\""), "body={body}");
+
+    // Revocation kills the access token.
+    let resp = send(
+        &router,
+        "POST",
+        "/revoke",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("authorization", auth_header.as_str()),
+        ],
+        &format!("token={access}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &router,
+        "POST",
+        "/introspect",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("authorization", auth_header.as_str()),
+        ],
+        &format!("token={access}"),
+    )
+    .await;
+    assert!(body_string(resp).await.contains("\"active\":false"));
+
+    // Refresh rotation, and reuse detection revokes the family.
+    let form = format!(
+        "grant_type=refresh_token&refresh_token={refresh}&client_id=mcp&client_secret=mcp-secret-1"
+    );
+    let resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form,
+    )
+    .await;
+    assert!(body_string(resp).await.contains("reuse"));
+
+    // The self-service page lists the granted app; revoking it clears it.
+    let resp = send(
+        &router,
+        "GET",
+        "/account",
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("Test MCP Server"), "page={page}");
+    let csrf = hidden_csrf(&page);
+    let resp = send(
+        &router,
+        "POST",
+        "/account/apps/revoke",
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("csrf={csrf}&client_id=mcp"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        !body_string(
+            send(
+                &router,
+                "GET",
+                "/account",
+                &[("cookie", cookie.as_str())],
+                ""
+            )
+            .await
+        )
+        .await
+        .contains("Test MCP Server")
+    );
+}
+
+#[tokio::test]
+async fn magic_link_login_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.magic_links = Some(true);
+    cfg.smtp = Some(gatekeeper::config::SmtpConfig {
+        host: "127.0.0.1".into(),
+        port: 25,
+        from: "gatekeeper@example.com".into(),
+        username: None,
+        password_env: None,
+        mode: Some("plain".into()),
+        dev_echo: Some(true),
+    });
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    let resp = send(&router, "GET", "/login/magic?rd=%2Faccount", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "gk_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let form = format!("email=alice%40example.com&csrf={csrf}&rd=%2Faccount");
+    let resp = send(
+        &router,
+        "POST",
+        "/login/magic",
+        &[
+            ("cookie", csrf_cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("Check your inbox"));
+
+    // dev_echo wrote the URL into the audit log instead of sending mail.
+    let (_, _, link) = store
+        .latest_audit("magic_link_sent")
+        .unwrap()
+        .expect("audit row");
+    let token = link.rsplit('/').next().unwrap().to_string();
+    let resp = send(&router, "GET", &format!("/magic/{token}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers().get(header::LOCATION).unwrap(), "/account");
+    let cookie = cookie_pair(set_cookie(&resp, "gk_session").unwrap());
+
+    let resp = send(
+        &router,
+        "GET",
+        "/account",
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("Your account"));
+
+    // Single use.
+    let resp = send(&router, "GET", &format!("/magic/{token}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn login_accepts_email_as_identifier() {
+    let (router, _store, _dir) = setup();
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "gk_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let form = format!(
+        "username=alice%40example.com&password=correct%20horse%20battery&csrf={csrf}&rd=%2F"
+    );
+    let resp = send(
+        &router,
+        "POST",
+        "/login",
+        &login_headers(&csrf_cookie),
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(set_cookie(&resp, "gk_session").is_some());
 }

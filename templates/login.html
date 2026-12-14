@@ -23,4 +23,7 @@
 <a class="oauth" href="/login/oauth/{{ s.id }}?rd={{ rd_enc }}">{{ s.label }}</a>
 {% endfor %}
 {% endif %}
+{% if magic_enabled %}
+<a class="oauth" href="/login/magic?rd={{ rd_enc }}">Email me a sign-in link</a>
+{% endif %}
 {% endblock %}

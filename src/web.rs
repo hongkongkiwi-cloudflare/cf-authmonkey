@@ -6,7 +6,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -22,7 +22,7 @@ use crate::store::{SessionUser, Store, StoreError};
 use crate::templates::{HomeTpl, LoginTpl, LogoutTpl, MessageTpl, SignedOutTpl};
 
 pub const CSRF_COOKIE: &str = "gk_csrf";
-const LOGIN_CSRF_TTL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const LOGIN_CSRF_TTL: Duration = Duration::from_secs(15 * 60);
 const OAUTH_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_LOGIN_BODY: usize = 16 * 1024;
 const MAX_PASSWORD_LEN: usize = 1024;
@@ -45,7 +45,7 @@ pub struct App {
 
 pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
     let dummy = crypto::random_token()?;
-    Ok(App {
+    let app = App {
         dummy_hash: crypto::hash_password(&dummy)?,
         cfg,
         store,
@@ -55,7 +55,9 @@ pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
             .timeout_write(Duration::from_secs(10))
             .build(),
         discovery: oauth::Discovery::new(),
-    })
+    };
+    crate::issuer::sync_config_clients(&app.cfg, &app.store);
+    Ok(app)
 }
 
 pub fn router(app: App) -> Router {
@@ -66,6 +68,45 @@ pub fn router(app: App) -> Router {
         .route("/login/oauth/{id}", get(oauth_begin))
         .route("/login/oauth/{id}/callback", get(oauth_callback))
         .route("/logout", get(logout_get).post(logout_post))
+        .route(
+            "/authorize",
+            get(crate::issuer::authorize_get).post(crate::issuer::authorize_post),
+        )
+        .route("/token", post(crate::issuer::token))
+        .route("/introspect", post(crate::issuer::introspect))
+        .route("/revoke", post(crate::issuer::revoke))
+        .route("/register", post(crate::issuer::register))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(crate::issuer::metadata),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(crate::issuer::metadata),
+        )
+        .route("/account", get(crate::selfservice::account))
+        .route("/account/password", post(crate::selfservice::password_post))
+        .route(
+            "/account/sessions/revoke",
+            post(crate::selfservice::session_revoke_post),
+        )
+        .route(
+            "/account/sessions/revoke-others",
+            post(crate::selfservice::logout_everywhere_post),
+        )
+        .route(
+            "/account/apps/revoke",
+            post(crate::selfservice::app_revoke_post),
+        )
+        .route(
+            "/account/identities/unlink",
+            post(crate::selfservice::unlink_post),
+        )
+        .route(
+            "/login/magic",
+            get(crate::selfservice::magic_get).post(crate::selfservice::magic_post),
+        )
+        .route("/magic/{token}", get(crate::selfservice::magic_redeem))
         .route("/api/verify", get(verify))
         .route("/healthz", get(healthz))
         .route("/style.css", get(style_css))
@@ -164,7 +205,7 @@ impl From<anyhow::Error> for AppError {
 
 // ---- shared helpers ----
 
-async fn current_session(
+pub(crate) async fn current_session(
     app: &App,
     jar: &CookieJar,
 ) -> Result<Option<(SessionUser, Vec<u8>)>, AppError> {
@@ -182,7 +223,7 @@ async fn current_session(
     Ok(user.map(|u| (u, hash)))
 }
 
-fn page<T: askama::Template>(tpl: T, status: StatusCode) -> Result<Response, AppError> {
+pub(crate) fn page<T: askama::Template>(tpl: T, status: StatusCode) -> Result<Response, AppError> {
     let body = tpl
         .render()
         .map_err(|e| AppError(anyhow!("render template: {e}")))?;
@@ -202,7 +243,12 @@ fn remote_ip(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
-fn auth_cookie(cfg: &Config, name: &str, value: &str, max_age: Duration) -> Cookie<'static> {
+pub(crate) fn auth_cookie(
+    cfg: &Config,
+    name: &str,
+    value: &str,
+    max_age: Duration,
+) -> Cookie<'static> {
     let mut b = Cookie::build((name.to_owned(), value.to_owned()))
         .path("/")
         .http_only(true)
@@ -273,7 +319,7 @@ pub fn safe_rd(rd: &str, cookie_domain: Option<&str>) -> String {
     }
 }
 
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -349,6 +395,7 @@ async fn login_get(
             error: "",
             retry_secs: 0,
             sources: &sources,
+            magic_enabled: app.cfg.magic_enabled(),
         },
         StatusCode::OK,
     )?;
@@ -409,13 +456,22 @@ async fn login_post(
                 error: "",
                 retry_secs: wait.max(1) as u64,
                 sources: &sources,
+                magic_enabled: app.cfg.magic_enabled(),
             },
             StatusCode::TOO_MANY_REQUESTS,
         )?;
         return Ok(body);
     }
 
-    let known = app.store.find_user(&username)?;
+    let known = if username.contains('@') {
+        app.store
+            .user_id_by_email(&username)?
+            .map(|id| app.store.find_user_by_id(id))
+            .transpose()?
+            .flatten()
+    } else {
+        app.store.find_user(&username)?
+    };
     let (hash, user_id, enabled) = match &known {
         Some(u) => (u.password_hash.clone(), Some(u.id), u.enabled),
         None => (app.dummy_hash.clone(), None, true),
@@ -431,6 +487,7 @@ async fn login_post(
             let id = user_id.expect("checked above");
             app.store.throttle_clear(&username)?;
             app.store.purge_expired_sessions(now)?;
+            app.store.purge_oauth(now)?;
             if app.cfg.audit_retention_days > 0 {
                 app.store
                     .prune_audit(now - (app.cfg.audit_retention_days * 86400) as i64)?;
@@ -490,6 +547,7 @@ fn deny_login(
             error: "Invalid username or password.",
             retry_secs: 0,
             sources: &sources,
+            magic_enabled: app.cfg.magic_enabled(),
         },
         StatusCode::UNAUTHORIZED,
     ) {
@@ -504,7 +562,7 @@ pub enum Verify {
     Busy,
 }
 
-async fn verify_bounded(app: &App, password: String, phc: &str) -> Verify {
+pub(crate) async fn verify_bounded(app: &App, password: String, phc: &str) -> Verify {
     let Ok(permit) = app.hash_permits.clone().try_acquire_owned() else {
         return Verify::Busy;
     };
@@ -520,7 +578,7 @@ async fn verify_bounded(app: &App, password: String, phc: &str) -> Verify {
 
 // ---- external sign-in sources ----
 
-fn message_page(status: StatusCode, title: &'static str, message: String) -> Response {
+pub(crate) fn message_page(status: StatusCode, title: &'static str, message: String) -> Response {
     match page(
         MessageTpl {
             title,

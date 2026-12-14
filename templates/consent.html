@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Authorize {{ client_name }}{% endblock %}
+{% block content %}
+<h1>Authorize {{ client_name }}?</h1>
+<p class="muted">{{ client_name }} wants to access your account:</p>
+<ul class="scopes">
+{% for s in scopes %}
+  <li><strong>{{ s.name }}</strong> — {{ s.desc }}</li>
+{% endfor %}
+</ul>
+<form method="post" action="/authorize">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="client_id" value="{{ client_id }}">
+  <input type="hidden" name="redirect_uri" value="{{ redirect_uri }}">
+  <input type="hidden" name="scope" value="{{ scope }}">
+  <input type="hidden" name="state" value="{{ state }}">
+  <input type="hidden" name="code_challenge" value="{{ challenge }}">
+  <input type="hidden" name="code_challenge_method" value="{{ method }}">
+  <input type="hidden" name="resource" value="{{ resource }}">
+  <button type="submit" name="decision" value="allow">Allow</button>
+  <button type="submit" name="decision" value="deny" class="secondary">Deny</button>
+</form>
+<p class="muted small">You can review and revoke this later in <a href="/account">your account</a>.</p>
+{% endblock %}

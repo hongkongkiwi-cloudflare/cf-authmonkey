@@ -50,6 +50,10 @@ CREATE INDEX idx_audit_ts ON audit (ts);
 ";
 
 const SCHEMA_V2: &str = "
+CREATE TABLE IF NOT EXISTS linked_accounts (id INTEGER PRIMARY KEY, source TEXT NOT NULL, subject TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE, email TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, UNIQUE (source, subject));
+";
+
+const SCHEMA_V3: &str = "
 CREATE TABLE IF NOT EXISTS linked_accounts (
     id INTEGER PRIMARY KEY,
     source TEXT NOT NULL,
@@ -59,6 +63,63 @@ CREATE TABLE IF NOT EXISTS linked_accounts (
     created_at INTEGER NOT NULL,
     UNIQUE (source, subject)
 );
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    secret_hash TEXT NOT NULL DEFAULT '',
+    redirect_uris TEXT NOT NULL DEFAULT '[]',
+    scopes TEXT NOT NULL DEFAULT '',
+    allow_client_credentials INTEGER NOT NULL DEFAULT 0,
+    allow_introspect INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'config',
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS consents (
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    scopes TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, client_id)
+);
+CREATE TABLE IF NOT EXISTS authorization_codes (
+    code_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS access_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER REFERENCES users (id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX idx_at_expiry ON access_tokens (expires_at);
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_rt_expiry ON refresh_tokens (expires_at);
+CREATE TABLE IF NOT EXISTS magic_links (
+    token_hash TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    rd TEXT NOT NULL DEFAULT '/',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX idx_ml_expiry ON magic_links (expires_at);
 ";
 
 /// Open (creating and migrating if needed) the SQLite store with the
@@ -110,6 +171,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch(SCHEMA_V2)
             .context("apply schema v2 (linked_accounts)")?;
         conn.pragma_update(None, "user_version", 2i64)
+            .context("bump user_version")?;
+    }
+    if version < 3 {
+        conn.execute_batch(SCHEMA_V3)
+            .context("apply schema v3 (oauth issuer)")?;
+        conn.pragma_update(None, "user_version", 3i64)
             .context("bump user_version")?;
     }
     Ok(())
