@@ -5,7 +5,7 @@
  * BSD-2-Clause
  */
 
-namespace OPNsense\GateKeeper;
+namespace OPNsense\AuthMonkey;
 
 use OPNsense\Base\BaseModel;
 

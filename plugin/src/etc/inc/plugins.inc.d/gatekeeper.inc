@@ -1,39 +1,39 @@
 <?php
 
 /**
- * Plugin registration for the GateKeeper identity provider.
+ * Plugin registration for the AuthMonkey identity provider.
  */
 
-function gatekeeper_enabled()
+function authmonkey_enabled()
 {
-    $model = new \OPNsense\GateKeeper\General();
+    $model = new \OPNsense\AuthMonkey\General();
     return (string)$model->enabled === '1';
 }
 
-function gatekeeper_syslog()
+function authmonkey_syslog()
 {
     return [
-        'gatekeeper' => [
-            'facility' => ['gatekeeper'],
+        'authmonkey' => [
+            'facility' => ['authmonkey'],
         ],
     ];
 }
 
-function gatekeeper_services()
+function authmonkey_services()
 {
-    if (!gatekeeper_enabled()) {
+    if (!authmonkey_enabled()) {
         return [];
     }
     return [
         [
-            'description' => gettext('GateKeeper Identity Provider (forward-auth SSO)'),
+            'description' => gettext('AuthMonkey Identity Provider (forward-auth SSO)'),
             'configd' => [
-                'restart' => ['gatekeeper restart'],
-                'start' => ['gatekeeper start'],
-                'stop' => ['gatekeeper stop'],
+                'restart' => ['authmonkey restart'],
+                'start' => ['authmonkey start'],
+                'stop' => ['authmonkey stop'],
             ],
-            'name' => 'gatekeeper',
-            'pidfile' => '/var/run/os_gatekeeper.pid',
+            'name' => 'authmonkey',
+            'pidfile' => '/var/run/os_authmonkey.pid',
         ],
     ];
 }

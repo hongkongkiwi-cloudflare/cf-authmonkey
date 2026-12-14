@@ -1,0 +1,9 @@
+<acl>
+    <page-services-authmonkey>
+        <name>Services: AuthMonkey SSO</name>
+        <patterns>
+            <pattern>ui/authmonkey/*</pattern>
+            <pattern>api/authmonkey/*</pattern>
+        </patterns>
+    </page-services-authmonkey>
+</acl>

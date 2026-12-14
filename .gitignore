@@ -2,7 +2,7 @@
 *.db
 *.db-shm
 *.db-wal
-gatekeeper.toml
+authmonkey.toml
 
 plugin/dist/
 dist/

@@ -6,7 +6,7 @@ fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    match gatekeeper::cli::run(&argv) {
+    match authmonkey::cli::run(&argv) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("error: {e:#}");

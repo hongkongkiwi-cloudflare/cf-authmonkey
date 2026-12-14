@@ -423,7 +423,7 @@ pub async fn magic_post(
     )?;
     let link = format!("{}/magic/{}", app.cfg.base_url(), token);
     let body = format!(
-        "Sign in to Gatekeeper:\n\n{link}\n\nThe link is valid for {} minutes and can be used once. If you did not ask for it, ignore this email.\n",
+        "Sign in to AuthMonkey:\n\n{link}\n\nThe link is valid for {} minutes and can be used once. If you did not ask for it, ignore this email.\n",
         MAGIC_TTL_SECS / 60
     );
     if smtp_cfg.dev_echo.unwrap_or(false) {
@@ -432,7 +432,7 @@ pub async fn magic_post(
     } else {
         let to = email.clone();
         let sent = tokio::task::spawn_blocking(move || {
-            smtp::send(&smtp_cfg, &to, "Your Gatekeeper sign-in link", body)
+            smtp::send(&smtp_cfg, &to, "Your AuthMonkey sign-in link", body)
         })
         .await
         .map_err(AppError::from)?;

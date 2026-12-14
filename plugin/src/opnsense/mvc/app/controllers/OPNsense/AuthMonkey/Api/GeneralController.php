@@ -5,9 +5,9 @@
  * BSD-2-Clause
  */
 
-namespace OPNsense\GateKeeper\Api;
+namespace OPNsense\AuthMonkey\Api;
 
-use OPNsense\GateKeeper\General;
+use OPNsense\AuthMonkey\General;
 
 class GeneralController extends \OPNsense\Base\ApiControllerBase
 {

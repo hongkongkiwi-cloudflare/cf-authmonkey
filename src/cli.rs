@@ -27,19 +27,19 @@ pub fn run(argv: &[String]) -> Result<i32> {
 
 fn print_usage() {
     println!(
-        "gatekeeper — small identity provider and forward-auth gate
+        "authmonkey — small identity provider and forward-auth gate
 
 usage:
-  gatekeeper serve [--config PATH]
-  gatekeeper check [--config PATH]
-  gatekeeper user add <USERNAME> [--group NAME]... [--display NAME] [--email ADDR] [--password-file PATH] [--config PATH]
-  gatekeeper user passwd <USERNAME> [--password-file PATH] [--config PATH]
-  gatekeeper user enable <USERNAME> on|off [--config PATH]
-  gatekeeper user rm <USERNAME> --yes [--config PATH]
-  gatekeeper user list [--json] [--config PATH]
+  authmonkey serve [--config PATH]
+  authmonkey check [--config PATH]
+  authmonkey user add <USERNAME> [--group NAME]... [--display NAME] [--email ADDR] [--password-file PATH] [--config PATH]
+  authmonkey user passwd <USERNAME> [--password-file PATH] [--config PATH]
+  authmonkey user enable <USERNAME> on|off [--config PATH]
+  authmonkey user rm <USERNAME> --yes [--config PATH]
+  authmonkey user list [--json] [--config PATH]
 
 Passwords are read from stdin, one line. The default config file is
-./gatekeeper.toml; settings can also come from GATEKEEPER_* environment
+./authmonkey.toml; settings can also come from AUTHMONKEY_* environment
 variables, which win over the file."
     );
 }
@@ -93,7 +93,7 @@ fn read_password(what: &str, password_file: Option<&str>) -> Result<String> {
     if std::io::stdin().is_terminal() {
         bail!(
             "refusing to read the {what} from the terminal (it would echo); pipe it in, e.g.:\n  \
-             read -rs PW && printf '%s\\n' \"$PW\" | gatekeeper user add NAME"
+             read -rs PW && printf '%s\\n' \"$PW\" | authmonkey user add NAME"
         );
     }
     let mut line = String::new();
@@ -162,7 +162,7 @@ fn cmd_user(args: &[String]) -> Result<i32> {
 fn user_enable(args: &[String]) -> Result<i32> {
     let mut rest = args.iter().filter(|a| !a.starts_with("--"));
     let (Some(username), Some(state)) = (rest.next(), rest.next()) else {
-        bail!("usage: gatekeeper user enable <USERNAME> on|off [--config PATH]");
+        bail!("usage: authmonkey user enable <USERNAME> on|off [--config PATH]");
     };
     let username = normalize_username(username)?;
     let enabled = match state.to_lowercase().as_str() {
@@ -186,7 +186,7 @@ fn user_enable(args: &[String]) -> Result<i32> {
 fn user_add(args: &[String]) -> Result<i32> {
     let Some(raw) = positional(args) else {
         bail!(
-            "usage: gatekeeper user add <USERNAME> [--group NAME]... [--display NAME] [--email ADDR] [--config PATH]"
+            "usage: authmonkey user add <USERNAME> [--group NAME]... [--display NAME] [--email ADDR] [--config PATH]"
         );
     };
     let username = normalize_username(raw)?;
@@ -213,7 +213,7 @@ fn user_add(args: &[String]) -> Result<i32> {
 
 fn user_passwd(args: &[String]) -> Result<i32> {
     let Some(raw) = positional(args) else {
-        bail!("usage: gatekeeper user passwd <USERNAME> [--config PATH]");
+        bail!("usage: authmonkey user passwd <USERNAME> [--config PATH]");
     };
     let username = normalize_username(raw)?;
     let cfg = config_from(args)?;
@@ -229,7 +229,7 @@ fn user_passwd(args: &[String]) -> Result<i32> {
 
 fn user_rm(args: &[String]) -> Result<i32> {
     let Some(raw) = positional(args) else {
-        bail!("usage: gatekeeper user rm <USERNAME> --yes [--config PATH]");
+        bail!("usage: authmonkey user rm <USERNAME> --yes [--config PATH]");
     };
     if !args.iter().any(|a| a == "--yes") {
         bail!("refusing to delete a user without --yes");

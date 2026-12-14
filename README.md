@@ -1,4 +1,4 @@
-# gatekeeper
+# authmonkey
 
 A small self-hosted identity provider in Rust, with its own user database,
 designed to sit in front of everything on an OPNsense box.
@@ -6,7 +6,7 @@ designed to sit in front of everything on an OPNsense box.
 Milestone 1 (this repo) is a **forward-auth gate**: a login portal plus a
 verify endpoint that a reverse proxy calls before serving any app. Milestone 2
 adds an OIDC issuer (discovery, authorize, token, JWKS) for apps that do their
-own login. The planned [os-gatekeeper plugin](#opnsense-plugin) wraps this
+own login. The planned [os-authmonkey plugin](#opnsense-plugin) wraps this
 service in OPNsense GUI pages.
 
 ## Why this shape
@@ -34,7 +34,7 @@ come later through core's SSO provider hook.
 ```
 src/main.rs      CLI entry point (tracing init, dispatch)
 src/cli.rs       serve, check, user add/passwd/rm/list
-src/config.rs    TOML + GATEKEEPER_* env config, validation
+src/config.rs    TOML + AUTHMONKEY_* env config, validation
 src/db.rs        SQLite open, PRAGMAs, migrations (PRAGMA user_version)
 src/store.rs     users, groups, sessions, throttles, audit (one Mutex<Connection>)
 src/crypto.rs    Argon2id hashing, token generation, SHA-256 token digests
@@ -47,28 +47,28 @@ tests/           store and HTTP-level integration tests
 
 ```sh
 cargo build
-gatekeeper check
-printf '%s\n' 'a-long-password' | gatekeeper user add alice --group admins
-gatekeeper serve                     # config from ./gatekeeper.toml + env
+authmonkey check
+printf '%s\n' 'a-long-password' | authmonkey user add alice --group admins
+authmonkey serve                     # config from ./authmonkey.toml + env
 ```
 
 Passwords are read from stdin, one line; the CLI refuses a TTY so nothing
-echoes. `gatekeeper user list --json` emits machine-readable rows for the
+echoes. `authmonkey user list --json` emits machine-readable rows for the
 plugin's PHP layer.
 
 ## Configuration
 
-File (`--config PATH`, default `./gatekeeper.toml`), overridden by
-`GATEKEEPER_*` environment variables:
+File (`--config PATH`, default `./authmonkey.toml`), overridden by
+`AUTHMONKEY_*` environment variables:
 
 | key                | env                         | default                  | meaning |
 |--------------------|-----------------------------|--------------------------|---------|
-| `listen`           | `GATEKEEPER_LISTEN`         | `127.0.0.1:7272`         | bind address; keep it loopback-only |
-| `database`         | `GATEKEEPER_DATABASE`       | `gatekeeper.db`          | SQLite file (0600, parent dir 0700) |
-| `public_url`       | `GATEKEEPER_PUBLIC_URL`     | `http://127.0.0.1:7272`  | portal base URL, no path |
-| `cookie_domain`    | `GATEKEEPER_COOKIE_DOMAIN`  | unset                    | parent domain for the session cookie and redirect allow-list |
-| `session_ttl_secs` | `GATEKEEPER_SESSION_TTL_SECS` | `43200`                | absolute session lifetime (min 300) |
-| `secure_cookies`   | `GATEKEEPER_SECURE_COOKIES` | https ? true : false     | forces the `__Secure-` cookie name |
+| `listen`           | `AUTHMONKEY_LISTEN`         | `127.0.0.1:7272`         | bind address; keep it loopback-only |
+| `database`         | `AUTHMONKEY_DATABASE`       | `authmonkey.db`          | SQLite file (0600, parent dir 0700) |
+| `public_url`       | `AUTHMONKEY_PUBLIC_URL`     | `http://127.0.0.1:7272`  | portal base URL, no path |
+| `cookie_domain`    | `AUTHMONKEY_COOKIE_DOMAIN`  | unset                    | parent domain for the session cookie and redirect allow-list |
+| `session_ttl_secs` | `AUTHMONKEY_SESSION_TTL_SECS` | `43200`                | absolute session lifetime (min 300) |
+| `secure_cookies`   | `AUTHMONKEY_SECURE_COOKIES` | https ? true : false     | forces the `__Secure-` cookie name |
 
 ## Forward-auth contract
 
@@ -120,7 +120,7 @@ reset flows, admin web UI (the OPNsense plugin pages will cover it).
 ## External login providers (Google, GitHub, any OIDC)
 
 Authentik-style "sources": each one is a button on the login page. Configure
-them in `[[sources]]` (see `deploy/gatekeeper.toml.example`); secrets come
+them in `[[sources]]` (see `deploy/authmonkey.toml.example`); secrets come
 from the environment via `client_secret_env`, never from the TOML file.
 
 - `type = "google"` and `type = "github"` are presets (endpoints + scopes).
@@ -167,7 +167,7 @@ for every request through Caddy.
 
 ## OAuth/OIDC authorization server (the MCP story)
 
-Gatekeeper is the single identity provider for everything on the box,
+AuthMonkey is the single identity provider for everything on the box,
 including MCP servers hosted by the other plugins:
 
 - `GET /.well-known/oauth-authorization-server` (and `/openid-configuration`)
@@ -228,7 +228,7 @@ verify → login → verify; recorded in the repo history message.
 house style (same layout as `opnsense-os-rustdesk-server`): MVC pages for
 service control, base settings and user management; a configd template that
 renders the base TOML plus the admin's extra config; an rc script running the
-service as an unprivileged `gatekeeper` user; and `scripts/build-pkg.sh`
+service as an unprivileged `authmonkey` user; and `scripts/build-pkg.sh`
 producing a `pkg create` package for the signed `opnsense-packages` catalog.
 See [plugin/README.md](plugin/README.md) and [deploy/README.md](deploy/README.md)
 for the manual path.

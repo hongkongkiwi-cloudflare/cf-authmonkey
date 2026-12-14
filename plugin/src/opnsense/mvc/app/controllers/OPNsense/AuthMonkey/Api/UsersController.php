@@ -5,7 +5,7 @@
  * BSD-2-Clause
  */
 
-namespace OPNsense\GateKeeper\Api;
+namespace OPNsense\AuthMonkey\Api;
 
 use OPNsense\Core\Backend;
 
@@ -18,7 +18,7 @@ class UsersController extends \OPNsense\Base\ApiControllerBase
     {
         $this->sessionClose();
         $backend = new Backend();
-        $raw = trim((string)$backend->configdRun("gatekeeper userlist"));
+        $raw = trim((string)$backend->configdRun("authmonkey userlist"));
         $rows = json_decode($raw, true);
         return ["rows" => is_array($rows) ? $rows : []];
     }
@@ -40,7 +40,7 @@ class UsersController extends \OPNsense\Base\ApiControllerBase
         }
         $pwfile = $this->writeSecret($password);
         $backend = new Backend();
-        $out = trim((string)$backend->configdRun("gatekeeper useradd", [$username, $groups, $pwfile]));
+        $out = trim((string)$backend->configdRun("authmonkey useradd", [$username, $groups, $pwfile]));
         @unlink($pwfile);
         if (str_contains($out, "created user")) {
             return ["result" => "saved"];
@@ -58,7 +58,7 @@ class UsersController extends \OPNsense\Base\ApiControllerBase
             return ["result" => "failed"];
         }
         $backend = new Backend();
-        $out = trim((string)$backend->configdRun("gatekeeper userdel", [$username]));
+        $out = trim((string)$backend->configdRun("authmonkey userdel", [$username]));
         if (str_contains($out, "deleted user")) {
             return ["result" => "saved"];
         }
@@ -77,7 +77,7 @@ class UsersController extends \OPNsense\Base\ApiControllerBase
         }
         $pwfile = $this->writeSecret($password);
         $backend = new Backend();
-        $out = trim((string)$backend->configdRun("gatekeeper userpasswd", [$username, $pwfile]));
+        $out = trim((string)$backend->configdRun("authmonkey userpasswd", [$username, $pwfile]));
         @unlink($pwfile);
         if (str_contains($out, "password updated")) {
             return ["result" => "saved"];
@@ -96,7 +96,7 @@ class UsersController extends \OPNsense\Base\ApiControllerBase
             return ["result" => "failed"];
         }
         $backend = new Backend();
-        $out = trim((string)$backend->configdRun("gatekeeper userenable", [$username, $enabled]));
+        $out = trim((string)$backend->configdRun("authmonkey userenable", [$username, $enabled]));
         if (str_contains($out, "enabled") || str_contains($out, "disabled")) {
             return ["result" => "saved"];
         }
@@ -108,7 +108,7 @@ class UsersController extends \OPNsense\Base\ApiControllerBase
      */
     private function writeSecret(string $secret): string
     {
-        $path = tempnam(sys_get_temp_dir(), "gkpw");
+        $path = tempnam(sys_get_temp_dir(), "ampw");
         chmod($path, 0600);
         file_put_contents($path, $secret . "\n");
         return $path;

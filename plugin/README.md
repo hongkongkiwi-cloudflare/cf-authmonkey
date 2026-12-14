@@ -1,6 +1,6 @@
-# os-gatekeeper
+# os-authmonkey
 
-OPNsense plugin wrapping the [GateKeeper](../README.md) identity provider
+OPNsense plugin wrapping the [AuthMonkey](../README.md) identity provider
 (Rust forward-auth SSO service with its own user database, Google/GitHub/OIDC
 login, per-app policies). Layout and packaging follow the
 `opnsense-os-*` house conventions (`Mk/plugins.mk`, `pkg create` via
@@ -13,12 +13,12 @@ login, per-app policies). Layout and packaging follow the
 sh ../scripts/build-freebsd.sh
 
 # 2. the plugin package (stages on macOS, creates .pkg on FreeBSD)
-GATEKEEPER_BIN=../target/release/gatekeeper sh scripts/build-pkg.sh
-# -> dist/os-gatekeeper-<version>.pkg
+AUTHMONKEY_BIN=../target/release/authmonkey sh scripts/build-pkg.sh
+# -> dist/os-authmonkey-<version>.pkg
 ```
 
 To place the plugin inside an OPNsense plugins repo checkout, copy this
-directory to `www/gatekeeper` (the root Makefile expects `../../Mk/plugins.mk`).
+directory to `www/authmonkey` (the root Makefile expects `../../Mk/plugins.mk`).
 
 ## What the GUI provides
 
@@ -31,7 +31,7 @@ directory to `www/gatekeeper` (the root Makefile expects `../../Mk/plugins.mk`).
   Passwords travel to configd through 0600 temp files, never argv or logs.
 
 Client secrets for OAuth sources are read from the environment; put them in
-`/etc/rc.conf.d/gatekeeper_secrets` (0600) on the box.
+`/etc/rc.conf.d/authmonkey_secrets` (0600) on the box.
 
 ## Deploy over SSH
 

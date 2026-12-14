@@ -1,5 +1,5 @@
 //! OAuth 2.1 / OIDC-flavored authorization server: the half that lets MCP
-//! servers and other apps authenticate against Gatekeeper. Discovery, RFC
+//! servers and other apps authenticate against AuthMonkey. Discovery, RFC
 //! 7591 dynamic client registration, /authorize with a consent screen,
 //! /token (authorization_code + refresh_token + client_credentials),
 //! RFC 7662 introspection and RFC 7009 revocation.

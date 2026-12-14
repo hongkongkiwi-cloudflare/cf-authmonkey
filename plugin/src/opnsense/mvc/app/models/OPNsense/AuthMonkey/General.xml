@@ -1,6 +1,6 @@
 <model>
-    <mount>/OPNsense/GateKeeper/General</mount>
-    <description>GateKeeper identity provider settings</description>
+    <mount>/OPNsense/AuthMonkey/General</mount>
+    <description>AuthMonkey identity provider settings</description>
     <version>0.3.0</version>
     <items>
         <enabled type="BooleanField">

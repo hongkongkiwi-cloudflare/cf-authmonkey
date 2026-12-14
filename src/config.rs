@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Service configuration. Defaults exist so the binary runs with no config
 /// file at all; production settings come from a TOML file and the
-/// `GATEKEEPER_*` environment (env wins).
+/// `AUTHMONKEY_*` environment (env wins).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Address the HTTP service binds to. Keep this loopback-only: the only
@@ -79,7 +79,7 @@ pub struct OAuthClient {
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
-    /// e.g. "Gatekeeper <auth@example.com>"
+    /// e.g. "AuthMonkey <auth@example.com>"
     pub from: String,
     pub username: Option<String>,
     pub password_env: Option<String>,
@@ -125,7 +125,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:7272".into(),
-            database: PathBuf::from("gatekeeper.db"),
+            database: PathBuf::from("authmonkey.db"),
             public_url: "http://127.0.0.1:7272".into(),
             cookie_domain: None,
             session_ttl_secs: 12 * 3600,
@@ -147,9 +147,9 @@ impl Config {
             .merge(Serialized::defaults(Config::default()))
             .merge(match file {
                 Some(f) => Toml::file_exact(f),
-                None => Toml::file("gatekeeper.toml"),
+                None => Toml::file("authmonkey.toml"),
             })
-            .merge(Env::prefixed("GATEKEEPER_"));
+            .merge(Env::prefixed("AUTHMONKEY_"));
         let cfg: Config = figment.extract()?;
         cfg.validate()?;
         Ok(cfg)
@@ -282,9 +282,9 @@ impl Config {
     /// browser refuses a lookalike cookie set over plain HTTP.
     pub fn cookie_name(&self) -> &'static str {
         if self.secure() {
-            "__Secure-gk_session"
+            "__Secure-am_session"
         } else {
-            "gk_session"
+            "am_session"
         }
     }
 

@@ -3,10 +3,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use base64::Engine as _;
-use gatekeeper::config::Config;
-use gatekeeper::crypto;
-use gatekeeper::store::{Store, StoreError};
-use gatekeeper::web;
+use authmonkey::config::Config;
+use authmonkey::crypto;
+use authmonkey::store::{Store, StoreError};
+use authmonkey::web;
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -14,7 +14,7 @@ use tower::ServiceExt;
 fn test_config(dir: &std::path::Path) -> Config {
     Config {
         listen: "127.0.0.1:0".into(),
-        database: dir.join("gatekeeper.db"),
+        database: dir.join("authmonkey.db"),
         public_url: "http://127.0.0.1:7272".into(),
         cookie_domain: Some("example.com".into()),
         session_ttl_secs: 3600,
@@ -133,11 +133,11 @@ async fn login_and_forward_auth_flow() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let csrf_cookie = cookie_pair(set_cookie(&resp, "gk_csrf").unwrap());
-    assert!(csrf_cookie.starts_with("gk_csrf="));
-    assert!(set_cookie(&resp, "gk_csrf").unwrap().contains("HttpOnly"));
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    assert!(csrf_cookie.starts_with("am_csrf="));
+    assert!(set_cookie(&resp, "am_csrf").unwrap().contains("HttpOnly"));
     let csrf = hidden_csrf(&body_string(resp).await);
-    assert_eq!(csrf_cookie, format!("gk_csrf={csrf}"));
+    assert_eq!(csrf_cookie, format!("am_csrf={csrf}"));
     assert!(body_contains_rd_marker(&csrf)); // hex token, no surprises
 
     // CSRF mismatch is rejected outright.
@@ -204,17 +204,17 @@ async fn login_and_forward_auth_flow() {
         resp.headers().get(header::LOCATION).unwrap(),
         "https://app.example.com/private/x"
     );
-    let session_cookie = set_cookie(&resp, "gk_session").unwrap().to_string();
+    let session_cookie = set_cookie(&resp, "am_session").unwrap().to_string();
     assert!(session_cookie.contains("HttpOnly") && session_cookie.contains("SameSite=Lax"));
     let token = session_cookie
         .split(';')
         .next()
         .unwrap()
-        .trim_start_matches("gk_session=")
+        .trim_start_matches("am_session=")
         .to_string();
 
     // Verify with the session -> identity headers for the proxy to copy.
-    let cookie = format!("gk_session={token}");
+    let cookie = format!("am_session={token}");
     let resp = send(
         &router,
         "GET",
@@ -277,7 +277,7 @@ async fn verify_requires_forwarded_host() {
 async fn repeated_failures_lock_the_account() {
     let (router, _store, _dir) = setup();
     let resp = send(&router, "GET", "/login", &[], "").await;
-    let csrf_cookie = cookie_pair(set_cookie(&resp, "gk_csrf").unwrap());
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
     let csrf = hidden_csrf(&body_string(resp).await);
     let headers = login_headers(&csrf_cookie);
     for _ in 0..5 {
@@ -301,7 +301,7 @@ async fn disabled_users_fail_closed() {
     store.set_enabled("bob", false).unwrap();
 
     let resp = send(&router, "GET", "/login", &[], "").await;
-    let csrf_cookie = cookie_pair(set_cookie(&resp, "gk_csrf").unwrap());
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
     let csrf = hidden_csrf(&body_string(resp).await);
     let form = format!("username=bob&password=bob-password-1&csrf={csrf}&rd=/");
     let resp = send(
@@ -347,7 +347,7 @@ async fn throttle_resets_after_window() {
     }
     assert!(store.throttle_check("carol", 5).unwrap().is_some());
     store
-        .throttle_fail("carol", 5 + gatekeeper::store::THROTTLE_WINDOW_SECS + 1)
+        .throttle_fail("carol", 5 + authmonkey::store::THROTTLE_WINDOW_SECS + 1)
         .unwrap();
     assert_eq!(store.throttle_check("carol", 100_000).unwrap(), None);
 }
@@ -405,7 +405,7 @@ fn safe_rd_redirect_targets() {
 async fn policy_requires_group_for_host() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
-    cfg.policies = vec![gatekeeper::config::Policy {
+    cfg.policies = vec![authmonkey::config::Policy {
         host: "private.example.com".into(),
         groups: vec!["staff".into()],
     }];
@@ -422,9 +422,9 @@ async fn policy_requires_group_for_host() {
     let token_hash = crypto::token_hash(&token);
     let alice = store.find_user("alice").unwrap().unwrap();
     store
-        .create_session(alice.id, &token_hash, gatekeeper::now(), 3600)
+        .create_session(alice.id, &token_hash, authmonkey::now(), 3600)
         .unwrap();
-    let cookie = format!("gk_session={}", crypto::hex(&token));
+    let cookie = format!("am_session={}", crypto::hex(&token));
     let base_headers = [
         ("cookie", cookie.as_str()),
         ("x-forwarded-proto", "https"),
@@ -543,7 +543,7 @@ async fn oauth_oidc_login_flow() {
     let base = mock_idp().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
-    cfg.sources = vec![gatekeeper::config::OAuthSource {
+    cfg.sources = vec![authmonkey::config::OAuthSource {
         id: "testidp".into(),
         label: "Test IdP".into(),
         kind: "oidc".into(),
@@ -585,8 +585,8 @@ async fn oauth_oidc_login_flow() {
         .unwrap_or("")
         .to_string();
     assert!(!state.is_empty());
-    let oauth_cookie = cookie_pair(set_cookie(&resp, "gk_oauth").unwrap());
-    assert!(oauth_cookie.starts_with("gk_oauth="));
+    let oauth_cookie = cookie_pair(set_cookie(&resp, "am_oauth").unwrap());
+    assert!(oauth_cookie.starts_with("am_oauth="));
 
     // Callback with the code: auto-provisions carol@example.com.
     let cb = format!("/login/oauth/testidp/callback?code=the-code&state={state}");
@@ -599,16 +599,16 @@ async fn oauth_oidc_login_flow() {
         resp.headers().get(header::LOCATION)
     );
     assert_eq!(resp.headers().get(header::LOCATION).unwrap(), "/after");
-    let session = set_cookie(&resp, "gk_session").unwrap().to_string();
+    let session = set_cookie(&resp, "am_session").unwrap().to_string();
     let token = session
         .split(';')
         .next()
         .unwrap()
-        .trim_start_matches("gk_session=")
+        .trim_start_matches("am_session=")
         .to_string();
 
     // The new session verifies, in the source's default group.
-    let cookie = format!("gk_session={token}");
+    let cookie = format!("am_session={token}");
     let resp = send(
         &router,
         "GET",
@@ -647,7 +647,7 @@ async fn oauth_oidc_login_flow() {
         .map(|s| s.split('&').next().unwrap_or(""))
         .unwrap_or("")
         .to_string();
-    let oc2 = cookie_pair(set_cookie(&resp, "gk_oauth").unwrap());
+    let oc2 = cookie_pair(set_cookie(&resp, "am_oauth").unwrap());
     let cb2 = format!("/login/oauth/testidp/callback?code=c2&state={state2}");
     let resp = send(&router, "GET", &cb2, &[("cookie", oc2.as_str())], "").await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
@@ -658,7 +658,7 @@ async fn oauth_oidc_login_flow() {
 async fn oauth_issuer_flow_for_mcp_clients() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
-    cfg.clients = vec![gatekeeper::config::OAuthClient {
+    cfg.clients = vec![authmonkey::config::OAuthClient {
         id: "mcp".into(),
         name: "Test MCP Server".into(),
         secret_env: Some("GK_TEST_MCP_SECRET".into()),
@@ -681,9 +681,9 @@ async fn oauth_issuer_flow_for_mcp_clients() {
     let token_hash = crypto::token_hash(&token);
     let alice = store.find_user("alice").unwrap().unwrap();
     store
-        .create_session(alice.id, &token_hash, gatekeeper::now(), 3600)
+        .create_session(alice.id, &token_hash, authmonkey::now(), 3600)
         .unwrap();
-    let cookie = format!("gk_session={}", crypto::hex(&token));
+    let cookie = format!("am_session={}", crypto::hex(&token));
 
     // MCP clients refuse servers whose metadata lacks PKCE support.
     let resp = send(
@@ -912,10 +912,10 @@ async fn magic_link_login_flow() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(dir.path());
     cfg.magic_links = Some(true);
-    cfg.smtp = Some(gatekeeper::config::SmtpConfig {
+    cfg.smtp = Some(authmonkey::config::SmtpConfig {
         host: "127.0.0.1".into(),
         port: 25,
-        from: "gatekeeper@example.com".into(),
+        from: "authmonkey@example.com".into(),
         username: None,
         password_env: None,
         mode: Some("plain".into()),
@@ -930,7 +930,7 @@ async fn magic_link_login_flow() {
 
     let resp = send(&router, "GET", "/login/magic?rd=%2Faccount", &[], "").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let csrf_cookie = cookie_pair(set_cookie(&resp, "gk_csrf").unwrap());
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
     let csrf = hidden_csrf(&body_string(resp).await);
     let form = format!("email=alice%40example.com&csrf={csrf}&rd=%2Faccount");
     let resp = send(
@@ -956,7 +956,7 @@ async fn magic_link_login_flow() {
     let resp = send(&router, "GET", &format!("/magic/{token}"), &[], "").await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(resp.headers().get(header::LOCATION).unwrap(), "/account");
-    let cookie = cookie_pair(set_cookie(&resp, "gk_session").unwrap());
+    let cookie = cookie_pair(set_cookie(&resp, "am_session").unwrap());
 
     let resp = send(
         &router,
@@ -978,7 +978,7 @@ async fn magic_link_login_flow() {
 async fn login_accepts_email_as_identifier() {
     let (router, _store, _dir) = setup();
     let resp = send(&router, "GET", "/login", &[], "").await;
-    let csrf_cookie = cookie_pair(set_cookie(&resp, "gk_csrf").unwrap());
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
     let csrf = hidden_csrf(&body_string(resp).await);
     let form = format!(
         "username=alice%40example.com&password=correct%20horse%20battery&csrf={csrf}&rd=%2F"
@@ -992,5 +992,5 @@ async fn login_accepts_email_as_identifier() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert!(set_cookie(&resp, "gk_session").is_some());
+    assert!(set_cookie(&resp, "am_session").is_some());
 }

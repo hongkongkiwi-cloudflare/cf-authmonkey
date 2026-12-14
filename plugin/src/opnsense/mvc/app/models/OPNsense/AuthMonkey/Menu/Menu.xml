@@ -1,0 +1,7 @@
+<menu>
+    <Services>
+        <AuthMonkey VisibleName="AuthMonkey SSO" cssClass="fa fa-key fa-fw">
+            <Overview VisibleName="Overview" url="/ui/authmonkey" Order="10"/>
+        </AuthMonkey>
+    </Services>
+</menu>

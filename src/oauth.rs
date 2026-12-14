@@ -16,7 +16,7 @@ use crate::config::{Config, OAuthSource};
 use crate::crypto;
 use crate::store::Store;
 
-pub const OAUTH_COOKIE: &str = "gk_oauth";
+pub const OAUTH_COOKIE: &str = "am_oauth";
 
 #[derive(Debug, Clone)]
 pub struct Endpoints {
@@ -303,7 +303,7 @@ fn get_json(agent: &Agent, url: &str, token: &str, accept: &str) -> anyhow::Resu
         .get(url)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Accept", accept)
-        .set("User-Agent", "gatekeeper")
+        .set("User-Agent", "authmonkey")
         .call()
         .map_err(|e| anyhow!("GET {url} failed: {e}"))?;
     resp.into_json()

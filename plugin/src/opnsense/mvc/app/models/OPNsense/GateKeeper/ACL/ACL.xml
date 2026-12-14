@@ -1,9 +1,0 @@
-<acl>
-    <page-services-gatekeeper>
-        <name>Services: GateKeeper SSO</name>
-        <patterns>
-            <pattern>ui/gatekeeper/*</pattern>
-            <pattern>api/gatekeeper/*</pattern>
-        </patterns>
-    </page-services-gatekeeper>
-</acl>

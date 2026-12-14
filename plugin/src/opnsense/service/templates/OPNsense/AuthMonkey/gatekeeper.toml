@@ -1,0 +1,12 @@
+listen = "{{ OPNsense.GateKeeper.general.listen }}"
+database = "/var/db/gatekeeper/gatekeeper.db"
+public_url = "{{ OPNsense.GateKeeper.general.public_url }}"
+{% if OPNsense.GateKeeper.general.cookie_domain %}
+cookie_domain = "{{ OPNsense.GateKeeper.general.cookie_domain }}"
+{% endif %}
+session_ttl_secs = {{ OPNsense.GateKeeper.general.session_ttl }}
+secure_cookies = {{ OPNsense.GateKeeper.general.secure_cookies == '1' ? 'true' : 'false' }}
+audit_retention_days = 90
+
+{# External login sources and per-app policies, pasted verbatim by the admin. #}
+{{ OPNsense.GateKeeper.general.custom_config }}

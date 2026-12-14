@@ -21,7 +21,7 @@ use crate::oauth;
 use crate::store::{SessionUser, Store, StoreError};
 use crate::templates::{HomeTpl, LoginTpl, LogoutTpl, MessageTpl, SignedOutTpl};
 
-pub const CSRF_COOKIE: &str = "gk_csrf";
+pub const CSRF_COOKIE: &str = "am_csrf";
 pub(crate) const LOGIN_CSRF_TTL: Duration = Duration::from_secs(15 * 60);
 const OAUTH_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_LOGIN_BODY: usize = 16 * 1024;
@@ -143,7 +143,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         listen = %cfg.listen,
         database = %cfg.database.display(),
         public_url = %cfg.public_url,
-        "gatekeeper listening"
+        "authmonkey listening"
     );
     axum::serve(listener, router(app))
         .with_graceful_shutdown(shutdown_signal())

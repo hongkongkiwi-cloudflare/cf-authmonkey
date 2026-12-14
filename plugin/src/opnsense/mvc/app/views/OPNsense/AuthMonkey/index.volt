@@ -1,4 +1,4 @@
-{#  GateKeeper SSO: settings, service control and user management.  #}
+{#  AuthMonkey SSO: settings, service control and user management.  #}
 
 <ul class="nav nav-tabs" role="tablist" id="gtabs">
     <li class="active"><a data-toggle="tab" href="#settings"><b class="fa fa-cog fa-fw"></b> {{ lang._('Settings') }}</a></li>
@@ -18,7 +18,7 @@
             </div>
         </div>
         <div class="alert alert-info" role="alert" style="margin-top:10px">
-            {{ lang._('Extra config (TOML) is where [[sources]] (Google/GitHub/OIDC logins), [[clients]] (MCP servers and apps allowed to use this IdP, with allow_introspect for token validation), [[policies]] (per-app group rules), and [smtp] + magic_links (email sign-in links) go. Client and SMTP secrets are read from /etc/rc.conf.d/gatekeeper_secrets via *_env keys. Users manage their own password, sessions and authorized apps at /account; all apps must be subdomains of the cookie domain.') }}
+            {{ lang._('Extra config (TOML) is where [[sources]] (Google/GitHub/OIDC logins), [[clients]] (MCP servers and apps allowed to use this IdP, with allow_introspect for token validation), [[policies]] (per-app group rules), and [smtp] + magic_links (email sign-in links) go. Client and SMTP secrets are read from /etc/rc.conf.d/authmonkey_secrets via *_env keys. Users manage their own password, sessions and authorized apps at /account; all apps must be subdomains of the cookie domain.') }}
         </div>
     </div>
 
@@ -51,7 +51,7 @@
     "use strict";
 
     function refreshStatus() {
-        ajaxGet("/api/gatekeeper/service/status", {}, function (data) {
+        ajaxGet("/api/authmonkey/service/status", {}, function (data) {
             const pill = $("#statusPill");
             pill.removeClass("label-default label-success label-danger");
             if (data.status === "running") {
@@ -65,21 +65,21 @@
     }
 
     function saveAndApply() {
-        saveFormToEndpoint("/api/gatekeeper/general/set", "frm_general_settings", function () {
-            ajaxCallPost("/api/gatekeeper/service/reconfigure", {}, function () {
+        saveFormToEndpoint("/api/authmonkey/general/set", "frm_general_settings", function () {
+            ajaxCallPost("/api/authmonkey/service/reconfigure", {}, function () {
                 refreshStatus();
             });
         });
     }
 
     function serviceAction(action) {
-        ajaxCallPost("/api/gatekeeper/service/" + action, {}, function () {
+        ajaxCallPost("/api/authmonkey/service/" + action, {}, function () {
             refreshStatus();
         });
     }
 
     function loadUsers() {
-        ajaxGet("/api/gatekeeper/users/search", {}, function (data) {
+        ajaxGet("/api/authmonkey/users/search", {}, function (data) {
             const tbody = $("#userGrid tbody").empty();
             (data.rows || []).forEach(function (u) {
                 const tr = $("<tr/>");
@@ -104,7 +104,7 @@
     }
 
     $(function () {
-        mapDataToFormUI({"frm_general_settings": "/api/gatekeeper/general/get"}).done(function () {
+        mapDataToFormUI({"frm_general_settings": "/api/authmonkey/general/get"}).done(function () {
             refreshStatus();
         });
 
@@ -114,7 +114,7 @@
         $("#restartAct").on("click", function () { serviceAction("restart"); });
 
         $("#addUserAct").on("click", function () {
-            ajaxCallPost("/api/gatekeeper/users/add", {
+            ajaxCallPost("/api/authmonkey/users/add", {
                 username: $("#nu_username").val(),
                 groups: $("#nu_groups").val(),
                 display: $("#nu_display").val(),
@@ -131,19 +131,19 @@
         $("#userGrid").on("click", ".act-del", function () {
             const u = $(this).data("u");
             if (confirm("Delete user " + u + "?")) {
-                ajaxCallPost("/api/gatekeeper/users/del", { username: u }, function () { loadUsers(); });
+                ajaxCallPost("/api/authmonkey/users/del", { username: u }, function () { loadUsers(); });
             }
         });
 
         $("#userGrid").on("click", ".act-toggle", function () {
-            ajaxCallPost("/api/gatekeeper/users/toggle", { username: $(this).data("u"), enabled: $(this).data("to") }, function () { loadUsers(); });
+            ajaxCallPost("/api/authmonkey/users/toggle", { username: $(this).data("u"), enabled: $(this).data("to") }, function () { loadUsers(); });
         });
 
         $("#userGrid").on("click", ".act-passwd", function () {
             const u = $(this).data("u");
             const pw = prompt("New password for " + u + " (min 8 chars):");
             if (pw && pw.length >= 8) {
-                ajaxCallPost("/api/gatekeeper/users/password", { username: u, password: pw }, function (data) {
+                ajaxCallPost("/api/authmonkey/users/password", { username: u, password: pw }, function (data) {
                     if (data.result !== "saved") { alert(data.output || "failed"); }
                 });
             }

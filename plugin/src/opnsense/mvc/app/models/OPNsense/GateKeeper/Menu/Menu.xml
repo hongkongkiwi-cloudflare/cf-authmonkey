@@ -1,7 +1,0 @@
-<menu>
-    <Services>
-        <GateKeeper VisibleName="GateKeeper SSO" cssClass="fa fa-key fa-fw">
-            <Overview VisibleName="Overview" url="/ui/gatekeeper" Order="10"/>
-        </GateKeeper>
-    </Services>
-</menu>

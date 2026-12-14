@@ -1,0 +1,49 @@
+#!/bin/sh
+
+# PROVIDE: os_authmonkey
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=authmonkey
+desc="AuthMonkey identity provider (forward-auth SSO)"
+rcvar=authmonkey_enable
+
+load_rc_config $name
+
+: ${authmonkey_enable:=NO}
+: ${authmonkey_user:=authmonkey}
+: ${authmonkey_group:=authmonkey}
+: ${authmonkey_chdir:=/var/db/authmonkey}
+: ${authmonkey_config:=/usr/local/etc/authmonkey/authmonkey.toml}
+
+pidfile=/var/run/os_authmonkey.pid
+command=/usr/sbin/daemon
+procname=/usr/local/bin/authmonkey
+command_args="-S -T os_authmonkey -p ${pidfile} /usr/bin/env HOME=${authmonkey_chdir} ${procname} serve --config ${authmonkey_config}"
+
+start_precmd=authmonkey_precmd
+
+authmonkey_precmd()
+{
+    if ! pw groupshow "${authmonkey_group}" >/dev/null 2>&1; then
+        pw groupadd -n "${authmonkey_group}"
+    fi
+    if ! pw usershow "${authmonkey_user}" >/dev/null 2>&1; then
+        pw useradd -n "${authmonkey_user}" -g "${authmonkey_group}" \
+            -d "${authmonkey_chdir}" -s /usr/sbin/nologin \
+            -c "AuthMonkey identity service"
+    fi
+    if [ ! -d "${authmonkey_chdir}" ]; then
+        mkdir -p -m 700 "${authmonkey_chdir}"
+    fi
+    chown -R "${authmonkey_user}:${authmonkey_group}" "${authmonkey_chdir}"
+    [ -f "${pidfile}" ] || install -o "${authmonkey_user}" -g "${authmonkey_group}" /dev/null "${pidfile}"
+    [ -f "${authmonkey_config}" ] || {
+        echo "authmonkey: config missing: ${authmonkey_config}" >&2
+        exit 1
+    }
+}
+
+run_rc_command "$1"

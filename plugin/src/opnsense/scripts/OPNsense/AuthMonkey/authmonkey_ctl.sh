@@ -1,18 +1,18 @@
 #!/bin/sh
 
-# Manage the GateKeeper identity service from configd.
+# Manage the AuthMonkey identity service from configd.
 
-BIN=/usr/local/bin/gatekeeper
-CONFIG=/usr/local/etc/gatekeeper/gatekeeper.toml
-PIDFILE=/var/run/os_gatekeeper.pid
-RC=/etc/rc.d/os_gatekeeper
+BIN=/usr/local/bin/authmonkey
+CONFIG=/usr/local/etc/authmonkey/authmonkey.toml
+PIDFILE=/var/run/os_authmonkey.pid
+RC=/etc/rc.d/os_authmonkey
 
 reload_template() {
     if [ -x /usr/local/sbin/configctl ]; then
-        /usr/local/sbin/configctl template reload OPNsense/GateKeeper >/dev/null 2>&1 || true
+        /usr/local/sbin/configctl template reload OPNsense/AuthMonkey >/dev/null 2>&1 || true
     fi
-    mkdir -p "$(dirname "$CONFIG")" /var/db/gatekeeper
-    chmod 700 /var/db/gatekeeper 2>/dev/null || true
+    mkdir -p "$(dirname "$CONFIG")" /var/db/authmonkey
+    chmod 700 /var/db/authmonkey 2>/dev/null || true
 }
 
 is_running() {
@@ -22,7 +22,7 @@ is_running() {
 case "$1" in
     start)
         reload_template
-        [ -x "$BIN" ] || { echo "gatekeeper binary missing: $BIN"; exit 1; }
+        [ -x "$BIN" ] || { echo "authmonkey binary missing: $BIN"; exit 1; }
         "$RC" start >/dev/null 2>&1 || "$RC" forcestart >/dev/null 2>&1
         echo "started"
         ;;
@@ -57,7 +57,7 @@ case "$1" in
     useradd)
         # $2 username, $3 comma-separated groups, $4 password file (removed after)
         if [ $# -lt 4 ]; then
-            echo "usage: gatekeeper_ctl.sh useradd <user> <groups.csv> <password-file>"
+            echo "usage: authmonkey_ctl.sh useradd <user> <groups.csv> <password-file>"
             exit 1
         fi
         GROUP_ARGS=""
@@ -68,19 +68,19 @@ case "$1" in
         "$BIN" user add "$2" $GROUP_ARGS --password-file "$4" --config "$CONFIG" && rm -f "$4"
         ;;
     userdel)
-        [ $# -ge 2 ] || { echo "usage: gatekeeper_ctl.sh userdel <user>"; exit 1; }
+        [ $# -ge 2 ] || { echo "usage: authmonkey_ctl.sh userdel <user>"; exit 1; }
         "$BIN" user rm "$2" --yes --config "$CONFIG"
         ;;
     userpasswd)
-        [ $# -ge 3 ] || { echo "usage: gatekeeper_ctl.sh userpasswd <user> <password-file>"; exit 1; }
+        [ $# -ge 3 ] || { echo "usage: authmonkey_ctl.sh userpasswd <user> <password-file>"; exit 1; }
         "$BIN" user passwd "$2" --password-file "$3" --config "$CONFIG" && rm -f "$3"
         ;;
     userenable)
-        [ $# -ge 3 ] || { echo "usage: gatekeeper_ctl.sh userenable <user> on|off"; exit 1; }
+        [ $# -ge 3 ] || { echo "usage: authmonkey_ctl.sh userenable <user> on|off"; exit 1; }
         "$BIN" user enable "$2" "$3" --config "$CONFIG"
         ;;
     *)
-        echo "usage: gatekeeper_ctl.sh {start|stop|restart|status|reconfigure|userlist|useradd|userdel|userpasswd|userenable}"
+        echo "usage: authmonkey_ctl.sh {start|stop|restart|status|reconfigure|userlist|useradd|userdel|userpasswd|userenable}"
         exit 2
         ;;
 esac
