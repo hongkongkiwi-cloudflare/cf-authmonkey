@@ -54,8 +54,10 @@ pub struct UserRow {
     pub groups: Vec<String>,
 }
 
-fn backoff_secs(fail_count: i64) -> i64 {
-    let exp = (fail_count - THROTTLE_THRESHOLD).clamp(0, 6) as u32;
+/// One audit event row: (id, ts, event, username, remote, detail).
+pub type AuditRow = (i64, i64, String, String, String, String);
+
+fn backoff_secs(fail_count: i64) -> i64 {    let exp = (fail_count - THROTTLE_THRESHOLD).clamp(0, 6) as u32;
     (THROTTLE_LOCK_BASE_SECS * (1i64 << exp)).min(THROTTLE_LOCK_MAX_SECS)
 }
 
@@ -390,8 +392,7 @@ impl Store {
     // ---- admin console ----
 
     /// Recent audit events, newest first: (id, ts, event, user, remote, detail).
-    pub fn list_audit(&self, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
-        let conn = self.conn();
+    pub fn list_audit(&self, limit: i64) -> Result<Vec<AuditRow>, StoreError> {        let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, ts, event, username, remote, detail FROM audit ORDER BY id DESC LIMIT ?1",
         )?;
@@ -1252,9 +1253,6 @@ impl Store {
 
 /// A registered OAuth client (config-pinned or dynamically registered).
 #[derive(Debug, Clone)]
-/// One audit event row: (id, ts, event, username, remote, detail).
-pub type AuditRow = (i64, i64, String, String, String, String);
-
 pub struct Client {
     pub id: String,
     pub name: String,
