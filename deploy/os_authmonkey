@@ -49,9 +49,9 @@ authmonkey_precmd()
         exit 1
     }
     # Safety net for upgrades: snapshot the database before a new binary
-    # (possibly with schema migrations) touches it. Best effort.
+    # (possibly with schema migrations) touches it. Best effort, rolling name.
     if [ "${authmonkey_backup_on_start:=YES}" = YES ] && [ -x "${procname}" ]; then
-        su -m "${authmonkey_user}" -c "${procname} backup --config ${authmonkey_config}" >/dev/null 2>&1 || \
+        su -m "${authmonkey_user}" -c "${procname} backup ${authmonkey_chdir}/backup-prestart.db --config ${authmonkey_config}" >/dev/null 2>&1 || \
             echo "authmonkey: pre-start backup failed (continuing)" >&2
     fi
 }
