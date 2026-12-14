@@ -5,4 +5,4 @@ web app on the box. Adds service control, base settings, and user management
 login providers (Google, GitHub, any OIDC IdP) and per-app access policies
 are configured in the TOML extra-config field.
 
-WWW: https://github.com/hongkongkiwi-home/opnsense-os-authmonkey
+WWW: https://github.com/hongkongkiwi/opnsense-os-authmonkey
