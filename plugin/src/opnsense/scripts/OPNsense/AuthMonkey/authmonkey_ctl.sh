@@ -94,7 +94,10 @@ case "$1" in
         TMP_KEEP_DAYS="${AUTHMONKEY_TMP_KEEP_DAYS:-7}"
         find /var/netflow -name '*.bck' -mtime "+$NETFLOW_KEEP_DAYS" -delete 2>/dev/null
         find /tmp -maxdepth 1 -type f \( -name '*.log' -o -name 'am-*' \) -mtime "+$TMP_KEEP_DAYS" -delete 2>/dev/null
-        for f in $(find /var/log /tmp -maxdepth 1 -type f -size +1024M 2>/dev/null); do
+        # AuthMonkey's own snapshots: keep the newest 7.
+        ls -1t /var/db/authmonkey/backup-2*.db 2>/dev/null | tail -n +8 | xargs rm -f 2>/dev/null
+        # -maxdepth 2 also covers per-module log dirs such as /var/log/filter.
+        for f in $(find /var/log /tmp -maxdepth 2 -type f -size +1024M 2>/dev/null); do
             : > "$f" 2>/dev/null && echo "truncated $f"
         done
         FREE=$(df -k / | tail -1 | awk '{print int($4 * 100 / ($3 + $4))}')

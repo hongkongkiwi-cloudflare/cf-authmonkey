@@ -1,0 +1,22 @@
+#!/bin/sh
+
+# PROVIDE: haproxy_authmonkey
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=haproxy_authmonkey
+desc="AuthMonkey forward-auth gate (HAProxy)"
+rcvar=haproxy_authmonkey_enable
+
+load_rc_config $name
+
+: ${haproxy_authmonkey_enable:=NO}
+
+pidfile=/var/run/haproxy-authmonkey.pid
+procname=/usr/local/sbin/haproxy
+command=/usr/local/sbin/haproxy
+command_args="-f /usr/local/etc/haproxy-authmonkey.conf"
+
+run_rc_command "$1"
