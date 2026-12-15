@@ -262,6 +262,32 @@ API). The plugin registers it as configd action `authmonkey.backup`
 service start (before schema migrations run; disable with
 `authmonkey_backup_on_start=NO` in `/etc/rc.conf.d/authmonkey`).
 
+## Gating an app with HAProxy
+
+`deploy/haproxy-authmonkey.conf` + `deploy/authmonkey_verify.lua` run a
+forward-auth gate in front of any backend. One frontend serves both the
+portal and the gated app, so no DNS name is needed:
+
+```
+install -m 644 deploy/authmonkey_verify.lua /usr/local/etc/haproxy-authmonkey.lua
+install -m 644 deploy/haproxy-authmonkey.conf /usr/local/etc/haproxy-authmonkey.conf
+haproxy -c -f /usr/local/etc/haproxy-authmonkey.conf && haproxy -f /usr/local/etc/haproxy-authmonkey.conf
+```
+
+- portal paths (`/login`, `/account`, `/admin`, `/token`, `/api/verify`, …)
+  go to AuthMonkey on `127.0.0.1:7272`;
+- every other path runs the Lua action, which calls `/api/verify` with the
+  client cookie. `200` sets `x-remote-user` / `-name` / `-email` / `-groups`
+  on the upstream request; otherwise browsers get a redirect to
+  `/login?rd=<path>` and API clients get `401`.
+
+HAProxy 3.x notes that cost time: the httpclient is `client:get{...}` (no
+generic `send`), request headers must be arrays (`{value}`), and response
+headers are unreliable — so identity is read from the JSON body that
+`/api/verify` returns. Point `public_url`/`cookie_domain` at the frontend
+address (`cookie_domain` may be an IP literal: it is used for `rd`
+validation only, cookies stay host-only).
+
 ## Admin console
 
 `/admin` (members of the `admins` group only) has the operator pages:

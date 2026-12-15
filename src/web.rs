@@ -1109,6 +1109,15 @@ async fn verify(
     }
     app.store.touch_session(&token_hash, crate::now())?;
     let groups = user.groups.join(",");
+    // Identity travels in headers (Caddy-style proxies) and in a JSON body
+    // (proxies whose subrequest client only exposes the body, e.g. HAProxy).
+    let body = serde_json::json!({
+        "sub": user.username,
+        "name": user.display_name,
+        "email": user.email,
+        "groups": groups,
+    })
+    .to_string();
     let mut resp = (
         StatusCode::OK,
         [
@@ -1116,7 +1125,9 @@ async fn verify(
             ("remote-name", user.display_name.as_str()),
             ("remote-email", user.email.as_str()),
             ("remote-groups", groups.as_str()),
+            ("content-type", "application/json"),
         ],
+        body,
     )
         .into_response();
     resp.headers_mut()
