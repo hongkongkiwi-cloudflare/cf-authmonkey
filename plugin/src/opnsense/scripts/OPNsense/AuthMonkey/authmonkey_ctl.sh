@@ -84,8 +84,28 @@ case "$1" in
         DEST="/var/db/authmonkey/backup-$(date +%Y%m%dT%H%M%S).db"
         "$BIN" backup "$DEST" --config "$CONFIG"
         ;;
+    diskguard)
+        # Keep the root filesystem healthy on a small firewall disk:
+        #  1. drop stale netflow snapshot backups (default: older than 14 days)
+        #  2. delete abandoned scratch logs in /tmp older than 7 days
+        #  3. truncate any single log over 1 GiB (open fds stay valid)
+        #  4. warn in syslog when free space drops under 20%
+        NETFLOW_KEEP_DAYS="${AUTHMONKEY_NETFLOW_KEEP_DAYS:-14}"
+        TMP_KEEP_DAYS="${AUTHMONKEY_TMP_KEEP_DAYS:-7}"
+        find /var/netflow -name '*.bck' -mtime "+$NETFLOW_KEEP_DAYS" -delete 2>/dev/null
+        find /tmp -maxdepth 1 -type f \( -name '*.log' -o -name 'am-*' \) -mtime "+$TMP_KEEP_DAYS" -delete 2>/dev/null
+        for f in $(find /var/log /tmp -maxdepth 1 -type f -size +1024M 2>/dev/null); do
+            : > "$f" 2>/dev/null && echo "truncated $f"
+        done
+        FREE=$(df -k / | tail -1 | awk '{print int($4 * 100 / ($3 + $4))}')
+        if [ "$FREE" -lt 20 ]; then
+            logger -t authmonkey-diskguard -p daemon.warning "root filesystem only ${FREE}% free"
+            echo "warning: root filesystem ${FREE}% free"
+        fi
+        df -h / | tail -1
+        ;;
     *)
-        echo "usage: authmonkey_ctl.sh {start|stop|restart|status|reconfigure|userlist|useradd|userdel|userpasswd|userenable|backup}"
+        echo "usage: authmonkey_ctl.sh {start|stop|restart|status|reconfigure|userlist|useradd|userdel|userpasswd|userenable|backup|diskguard}"
         exit 2
         ;;
 esac
