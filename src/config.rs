@@ -270,8 +270,14 @@ impl Config {
                 .is_some_and(|s| s.mode.as_deref() != Some("none"))
     }
 
+    /// True when `s` is an IP literal. Never a valid cookie `Domain`
+    /// attribute nor a WebAuthn RP id, but fine for `rd` validation.
     pub fn passkeys_enabled(&self) -> bool {
-        self.passkeys.unwrap_or(false) && self.cookie_domain.is_some()
+        self.passkeys.unwrap_or(false)
+            && self
+                .cookie_domain
+                .as_deref()
+                .is_some_and(|d| !is_ip_literal(d))
     }
 
     pub fn email_otp_enabled(&self) -> bool {
@@ -316,4 +322,15 @@ impl Config {
     pub fn session_ttl(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.session_ttl_secs)
     }
+}
+
+/// True when `s` is an IPv4/IPv6 literal. Browsers reject such a cookie
+/// `Domain` attribute and WebAuthn needs a real domain as RP id, but it is
+/// still the right value for `rd` (return-to) validation on IP-only hosts.
+pub fn is_ip_literal(s: &str) -> bool {
+    s.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok()
 }

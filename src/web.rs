@@ -306,7 +306,9 @@ pub(crate) fn auth_cookie(
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(cookie::time::Duration::seconds(max_age.as_secs() as i64));
-    if let Some(domain) = cfg.cookie_domain() {
+    // A cookie `Domain` attribute must be a DNS name; on IP-only hosts the
+    // cookie stays host-only, which is what browsers accept.
+    if let Some(domain) = cfg.cookie_domain().filter(|d| !crate::config::is_ip_literal(d)) {
         b = b.domain(domain.to_owned());
     }
     if cfg.secure() {
@@ -320,7 +322,9 @@ fn unset_cookie(cfg: &Config, name: &str) -> Cookie<'static> {
         .path("/")
         .http_only(true)
         .max_age(cookie::time::Duration::seconds(0));
-    if let Some(domain) = cfg.cookie_domain() {
+    // A cookie `Domain` attribute must be a DNS name; on IP-only hosts the
+    // cookie stays host-only, which is what browsers accept.
+    if let Some(domain) = cfg.cookie_domain().filter(|d| !crate::config::is_ip_literal(d)) {
         b = b.domain(domain.to_owned());
     }
     if cfg.secure() {
