@@ -32,4 +32,7 @@
 {% if otp_enabled %}
 <a class="oauth" href="/login/otp?rd={{ rd_enc }}">Email me a 6-digit code</a>
 {% endif %}
+{% if reset_enabled %}
+<p class="muted small"><a href="/login/reset">Forgot password?</a></p>
+{% endif %}
 {% endblock %}

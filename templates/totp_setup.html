@@ -4,6 +4,17 @@
 <h1>Two-factor authentication</h1>
 {% if enabled %}
 <p>Time-based codes (TOTP) are <strong>enabled</strong> for password sign-ins.</p>
+<p class="muted small">Recovery codes remaining: {{ recovery_remaining }}</p>
+{% if !recovery_codes.is_empty() %}
+<div class="notice">
+<p><strong>Save these recovery codes now — they will not be shown again.</strong> Each code can be used once at sign-in if you lose your authenticator.</p>
+<ul class="recovery-codes">
+{% for code in recovery_codes %}
+  <li><code>{{ code }}</code></li>
+{% endfor %}
+</ul>
+</div>
+{% endif %}
 <form method="post" action="/account/totp/disable">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <button type="submit" class="secondary">Disable</button>
@@ -12,7 +23,7 @@
 <p>Add an authenticator app (Aegis, 1Password, Google Authenticator, ...) by adding this secret:</p>
 <p><code class="secret">{{ secret }}</code></p>
 <p class="muted small">Or paste this URI into your app:<br><code class="secret">{{ uri }}</code></p>
-<p>Then enter the current 6-digit code to confirm:</p>
+<p>Then enter the current 6-digit code to confirm. You will receive one-time recovery codes after enabling.</p>
 <form method="post" action="/account/totp/enable">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <label for="code">6-digit code</label>

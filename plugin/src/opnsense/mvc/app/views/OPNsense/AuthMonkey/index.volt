@@ -96,6 +96,9 @@
                         .data("to", u.enabled ? "0" : "1")
                 );
                 btns.append($('<button class="btn btn-xs btn-default act-passwd"/>').text("password").data("u", u.username));
+                btns.append($('<button class="btn btn-xs btn-default act-unlock"/>').text("unlock").data("u", u.username));
+                btns.append($('<button class="btn btn-xs btn-default act-mfa"/>').text("reset MFA").data("u", u.username));
+                btns.append($('<button class="btn btn-xs btn-default act-revoke"/>').text("revoke sessions").data("u", u.username));
                 btns.append($('<button class="btn btn-xs btn-danger act-del"/>').text("delete").data("u", u.username));
                 tr.append(btns);
                 tbody.append(tr);
@@ -144,6 +147,31 @@
             const pw = prompt("New password for " + u + " (min 8 chars):");
             if (pw && pw.length >= 8) {
                 ajaxCallPost("/api/authmonkey/users/password", { username: u, password: pw }, function (data) {
+                    if (data.result !== "saved") { alert(data.output || "failed"); }
+                });
+            }
+        });
+
+        $("#userGrid").on("click", ".act-unlock", function () {
+            ajaxCallPost("/api/authmonkey/users/unlock", { username: $(this).data("u") }, function (data) {
+                if (data.result !== "saved") { alert(data.output || "failed"); }
+            });
+        });
+
+        $("#userGrid").on("click", ".act-mfa", function () {
+            const u = $(this).data("u");
+            if (confirm("Reset TOTP, recovery codes and passkeys for " + u + "?")) {
+                ajaxCallPost("/api/authmonkey/users/mfaReset", { username: u }, function (data) {
+                    if (data.result !== "saved") { alert(data.output || "failed"); }
+                    loadUsers();
+                });
+            }
+        });
+
+        $("#userGrid").on("click", ".act-revoke", function () {
+            const u = $(this).data("u");
+            if (confirm("Sign out all sessions and revoke app tokens for " + u + "?")) {
+                ajaxCallPost("/api/authmonkey/users/revokeSessions", { username: u }, function (data) {
                     if (data.result !== "saved") { alert(data.output || "failed"); }
                 });
             }

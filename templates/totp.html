@@ -7,8 +7,9 @@
 {% endif %}
 <form method="post" action="/login/totp">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label for="code">6-digit code from your authenticator app</label>
-  <input id="code" type="text" name="code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" required autofocus>
+  <label for="code">Authenticator code or recovery code</label>
+  <input id="code" type="text" name="code" inputmode="text" maxlength="20" autocomplete="one-time-code" required autofocus>
   <button type="submit">Verify</button>
 </form>
+<p class="muted small">Enter the 6-digit code from your authenticator app, or one of your saved recovery codes.</p>
 {% endblock %}

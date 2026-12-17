@@ -41,6 +41,14 @@ pub fn token_hash(token: &[u8]) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
+/// HMAC-SHA256, used to sign stateless cookies (pending TOTP, OAuth state).
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -112,21 +120,52 @@ pub fn totp_at(secret_b32: &str, counter: u64) -> Option<String> {
     Some(format!("{:06}", bin % 1_000_000))
 }
 
-/// Verify a TOTP code against the current step and one step of clock skew.
-pub fn totp_verify(secret_b32: &str, code: &str, now: i64) -> bool {
+/// Verify a TOTP code against the current step and one step of clock skew,
+/// returning the matched 30-second step (for replay tracking).
+pub fn totp_match(secret_b32: &str, code: &str, now: i64) -> Option<u64> {
     let trimmed = code.trim();
     if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let counter = (now as u64) / 30;
     for step in [counter, counter.wrapping_sub(1), counter + 1] {
         if let Some(expected) = totp_at(secret_b32, step)
             && bool::from(expected.as_bytes().ct_eq(trimmed.as_bytes()))
         {
-            return true;
+            return Some(step);
         }
     }
-    false
+    None
+}
+
+/// Verify a TOTP code against the current step and one step of clock skew.
+pub fn totp_verify(secret_b32: &str, code: &str, now: i64) -> bool {
+    totp_match(secret_b32, code, now).is_some()
+}
+
+/// Normalize a human-entered recovery code and hash it for storage.
+pub fn recovery_code_hash(input: &str) -> Option<String> {
+    let normalized: String = input
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if normalized.len() != 16 {
+        return None;
+    }
+    Some(hex(&Sha256::digest(normalized.as_bytes())))
+}
+
+/// Generate one formatted recovery code: `xxxx-xxxx-xxxx-xxxx` (64 random bits).
+pub fn recovery_code() -> Option<String> {
+    let raw = hex(&random_token().ok()?);
+    Some(format!(
+        "{}-{}-{}-{}",
+        &raw[0..4],
+        &raw[4..8],
+        &raw[8..12],
+        &raw[12..16]
+    ))
 }
 
 // ---- Ed25519 JWT (EdDSA) ----

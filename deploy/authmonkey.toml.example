@@ -11,14 +11,18 @@ database = "/var/db/authmonkey/authmonkey.db"
 public_url = "https://auth.example.com"
 cookie_domain = "example.com"
 session_ttl_secs = 43200
+session_idle_secs = 7200            # idle expiry; 0 disables
 audit_retention_days = 90
 # RFC 7591 dynamic client registration (MCP clients self-register). true = on.
 #dynamic_registration = true
 # WebAuthn passkeys; needs cookie_domain to be a real DNS domain (not an IP).
 #passkeys = true
-# TOTP-style 2FA is always available at /account/totp. Email 6-digit sign-in
-# codes need a working [smtp] below; magic links use the same relay.
+# TOTP-style 2FA is always available at /account/totp (with recovery codes).
+# Email 6-digit sign-in codes and password reset links need [smtp] below.
 #email_otp = true
+#password_reset = true
+# Require TOTP/passkey MFA for every gated host (per-policy override below).
+#require_mfa = true
 
 # ---- External login providers (like Authentik "sources") ------------------
 # Secrets are read from the environment, exported by the rc script from
@@ -61,6 +65,7 @@ audit_retention_days = 90
 #[[policies]]
 #host = "admin.example.com"
 #groups = ["admins"]
+#require_mfa = true               # per-host MFA requirement override
 
 # ---- OAuth/OIDC authorization server (MCP clients, apps) -------------------
 # Secret env vars live in /etc/rc.conf.d/authmonkey_secrets.

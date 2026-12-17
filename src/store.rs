@@ -22,6 +22,8 @@ pub enum StoreError {
     Other(#[from] anyhow::Error),
     #[error("username already exists")]
     UsernameTaken,
+    #[error("email address already exists")]
+    EmailTaken,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +44,8 @@ pub struct SessionUser {
     pub display_name: String,
     pub email: String,
     pub groups: Vec<String>,
+    /// True when the account has TOTP enabled or at least one passkey.
+    pub mfa_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +54,7 @@ pub struct UserRow {
     pub display_name: String,
     pub email: String,
     pub enabled: bool,
+    pub totp_enabled: bool,
     pub created_at: i64,
     pub groups: Vec<String>,
 }
@@ -57,9 +62,9 @@ pub struct UserRow {
 /// One audit event row: (id, ts, event, username, remote, detail).
 pub type AuditRow = (i64, i64, String, String, String, String);
 
-fn backoff_secs(fail_count: i64) -> i64 {
-    let exp = (fail_count - THROTTLE_THRESHOLD).clamp(0, 6) as u32;
-    (THROTTLE_LOCK_BASE_SECS * (1i64 << exp)).min(THROTTLE_LOCK_MAX_SECS)
+fn backoff_secs_limit(fail_count: i64, threshold: i64, base: i64, max: i64) -> i64 {
+    let exp = (fail_count - threshold).clamp(0, 6) as u32;
+    (base * (1i64 << exp)).min(max)
 }
 
 fn is_unique_violation(e: &rusqlite::Error) -> bool {
@@ -106,7 +111,11 @@ impl Store {
         email: &str,
     ) -> Result<i64, StoreError> {
         let now = crate::now();
-        let res = self.conn().query_row(
+        let conn = self.conn();
+        if !email.trim().is_empty() && Self::email_in_use_conn(&conn, email, None)? {
+            return Err(StoreError::EmailTaken);
+        }
+        let res = conn.query_row(
             "INSERT INTO users (username, password_hash, display_name, email, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
             params![username, password_hash, display_name, email, now],
@@ -117,6 +126,21 @@ impl Store {
             Err(e) if is_unique_violation(&e) => Err(StoreError::UsernameTaken),
             Err(e) => Err(e.into()),
         }
+    }
+
+    fn email_in_use_conn(
+        conn: &Connection,
+        email: &str,
+        exclude_username: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM users
+             WHERE email != '' AND lower(email) = lower(?1)
+               AND (?2 IS NULL OR username != ?2)",
+            params![email, exclude_username],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     pub fn find_user(&self, username: &str) -> Result<Option<UserAuth>, StoreError> {
@@ -149,6 +173,23 @@ impl Store {
         Ok(n > 0)
     }
 
+    pub fn set_user_profile(
+        &self,
+        username: &str,
+        display_name: &str,
+        email: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        if !email.trim().is_empty() && Self::email_in_use_conn(&conn, email, Some(username))? {
+            return Err(StoreError::EmailTaken);
+        }
+        let n = conn.execute(
+            "UPDATE users SET display_name = ?2, email = ?3, updated_at = ?4 WHERE username = ?1",
+            params![username, display_name, email, crate::now()],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn find_user_by_id(&self, id: i64) -> Result<Option<UserAuth>, StoreError> {
         Ok(self
             .conn()
@@ -172,20 +213,64 @@ impl Store {
     }
 
     pub fn set_enabled(&self, username: &str, enabled: bool) -> Result<bool, StoreError> {
-        let n = self.conn().execute(
+        let conn = self.conn();
+        let now = crate::now();
+        let n = conn.execute(
             "UPDATE users SET enabled = ?2, updated_at = ?3 WHERE username = ?1",
-            params![username, enabled as i64, crate::now()],
+            params![username, enabled as i64, now],
         )?;
+        if n > 0
+            && !enabled
+            && let Some(id) = conn
+                .query_row(
+                    "SELECT id FROM users WHERE username = ?1",
+                    params![username],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+        {
+            // Disabling must kill live sessions and OAuth tokens so a later
+            // re-enable does not resurrect old credentials.
+            conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![id])?;
+            conn.execute("DELETE FROM refresh_tokens WHERE user_id = ?1", params![id])?;
+            conn.execute("DELETE FROM access_tokens WHERE user_id = ?1", params![id])?;
+        }
         Ok(n > 0)
+    }
+
+    pub fn revoke_all_user_tokens(&self, user_id: i64) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM refresh_tokens WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        conn.execute(
+            "DELETE FROM access_tokens WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_all_sessions(&self, user_id: i64) -> Result<(), StoreError> {
+        self.conn()
+            .execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+        Ok(())
     }
 
     /// Store a base32 TOTP secret; the factor stays disabled until the user
     /// confirms a code from their authenticator app.
     pub fn set_totp_secret(&self, username: &str, secret_b32: &str) -> Result<bool, StoreError> {
-        let n = self.conn().execute(
-            "UPDATE users SET totp_secret = ?2, totp_enabled = 0, updated_at = ?3 WHERE username = ?1",
+        let conn = self.conn();
+        let n = conn.execute(
+            "UPDATE users SET totp_secret = ?2, totp_enabled = 0, totp_last_step = 0, updated_at = ?3 WHERE username = ?1",
             params![username, secret_b32, crate::now()],
         )?;
+        if n > 0 {
+            conn.execute(
+                "DELETE FROM recovery_codes WHERE user_id = (SELECT id FROM users WHERE username = ?1)",
+                params![username],
+            )?;
+        }
         Ok(n > 0)
     }
 
@@ -197,12 +282,76 @@ impl Store {
                 params![username, crate::now()],
             )?
         } else {
-            conn.execute(
-                "UPDATE users SET totp_secret = '', totp_enabled = 0, updated_at = ?2 WHERE username = ?1",
+            let changed = conn.execute(
+                "UPDATE users SET totp_secret = '', totp_enabled = 0, totp_last_step = 0, updated_at = ?2 WHERE username = ?1",
                 params![username, crate::now()],
-            )?
+            )?;
+            if changed > 0 {
+                conn.execute(
+                    "DELETE FROM recovery_codes WHERE user_id = (SELECT id FROM users WHERE username = ?1)",
+                    params![username],
+                )?;
+            }
+            changed
         };
         Ok(n > 0)
+    }
+
+    /// Atomically record a TOTP step as used; false means it was replayed.
+    pub fn consume_totp_step(&self, username: &str, step: i64) -> Result<bool, StoreError> {
+        let n = self.conn().execute(
+            "UPDATE users SET totp_last_step = ?2
+             WHERE username = ?1 AND totp_enabled = 1 AND totp_last_step < ?2",
+            params![username, step],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn replace_recovery_codes(
+        &self,
+        user_id: i64,
+        hashes: &[String],
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM recovery_codes WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        let now = crate::now();
+        for hash in hashes {
+            tx.execute(
+                "INSERT INTO recovery_codes (user_id, code_hash, used, created_at) VALUES (?1, ?2, 0, ?3)",
+                params![user_id, hash, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark a recovery code used; true only on first use.
+    pub fn consume_recovery_code(&self, user_id: i64, code_hash: &str) -> Result<bool, StoreError> {
+        let n = self.conn().execute(
+            "UPDATE recovery_codes SET used = 1
+             WHERE user_id = ?1 AND code_hash = ?2 AND used = 0",
+            params![user_id, code_hash],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn count_unused_recovery_codes(&self, user_id: i64) -> Result<i64, StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM recovery_codes WHERE user_id = ?1 AND used = 0",
+            params![user_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn delete_all_webauthn_credentials(&self, user_id: i64) -> Result<usize, StoreError> {
+        Ok(self.conn().execute(
+            "DELETE FROM webauthn_credentials WHERE user_id = ?1",
+            params![user_id],
+        )?)
     }
 
     pub fn totp_secret_for(&self, username: &str) -> Result<Option<String>, StoreError> {
@@ -247,6 +396,29 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Atomically return an existing value or insert `candidate`; avoids
+    /// races when two first requests both try to initialize a key.
+    pub fn kv_get_or_init(&self, key: &str, candidate: &str) -> Result<String, StoreError> {
+        let conn = self.conn();
+        if let Some(v) = conn
+            .query_row("SELECT v FROM config_kv WHERE k = ?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            return Ok(v);
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO config_kv (k, v) VALUES (?1, ?2)",
+            params![key, candidate],
+        )?;
+        Ok(
+            conn.query_row("SELECT v FROM config_kv WHERE k = ?1", params![key], |r| {
+                r.get(0)
+            })?,
+        )
     }
 
     // ---- WebAuthn credentials & email OTP (schema v6) ----
@@ -496,6 +668,13 @@ impl Store {
         )? > 0)
     }
 
+    pub fn set_client_credentials(&self, client_id: &str, allow: bool) -> Result<bool, StoreError> {
+        Ok(self.conn().execute(
+            "UPDATE oauth_clients SET allow_client_credentials = ?2 WHERE id = ?1",
+            params![client_id, i64::from(allow)],
+        )? > 0)
+    }
+
     pub fn delete_user(&self, username: &str) -> Result<bool, StoreError> {
         let conn = self.conn();
         let Some(id) = conn
@@ -518,6 +697,9 @@ impl Store {
     }
 
     pub fn add_group(&self, username: &str, group: &str) -> Result<(), StoreError> {
+        if !crate::config::valid_group_name(group) {
+            return Ok(());
+        }
         let conn = self.conn();
         conn.execute(
             "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
@@ -534,7 +716,7 @@ impl Store {
     pub fn list_users(&self) -> Result<Vec<UserRow>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT username, display_name, email, enabled, created_at
+            "SELECT username, display_name, email, enabled, totp_enabled, created_at
              FROM users ORDER BY username",
         )?;
         let mut base = Vec::new();
@@ -545,13 +727,14 @@ impl Store {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)? != 0,
-                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(4)? != 0,
+                r.get::<_, i64>(5)?,
             ));
         }
         drop(it);
         drop(stmt);
         let mut rows = Vec::with_capacity(base.len());
-        for (username, display_name, email, enabled, created_at) in base {
+        for (username, display_name, email, enabled, totp_enabled, created_at) in base {
             let mut groups = Vec::new();
             let mut g = conn.prepare(
                 "SELECT g.name FROM user_groups ug
@@ -568,6 +751,7 @@ impl Store {
                 display_name,
                 email,
                 enabled,
+                totp_enabled,
                 created_at,
                 groups,
             });
@@ -594,26 +778,42 @@ impl Store {
     }
 
     /// Resolve a session token digest to its user, if the session is alive
-    /// and the user is enabled. Disabled users fail closed mid-session.
+    /// (absolute and optional idle lifetime) and the user is enabled.
     pub fn session_user(
         &self,
         token_hash: &[u8],
         now: i64,
     ) -> Result<Option<SessionUser>, StoreError> {
+        self.session_user_idle(token_hash, now, 0)
+    }
+
+    /// Like `session_user`, but also rejects sessions idle longer than
+    /// `idle_secs` (0 disables idle expiry).
+    pub fn session_user_idle(
+        &self,
+        token_hash: &[u8],
+        now: i64,
+        idle_secs: i64,
+    ) -> Result<Option<SessionUser>, StoreError> {
         let conn = self.conn();
         let row = conn
             .query_row(
-                "SELECT u.id, u.username, u.display_name, u.email
+                "SELECT u.id, u.username, u.display_name, u.email, u.totp_enabled,
+                        EXISTS(SELECT 1 FROM webauthn_credentials w WHERE w.user_id = u.id)
                  FROM sessions s JOIN users u ON u.id = s.user_id
-                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.enabled = 1",
-                params![token_hash.to_vec(), now],
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.enabled = 1
+                   AND (?3 = 0 OR s.last_seen_at > ?2 - ?3)",
+                params![token_hash.to_vec(), now, idle_secs],
                 |r| {
+                    let totp: bool = r.get::<_, i64>(4)? != 0;
+                    let passkey: bool = r.get::<_, i64>(5)? != 0;
                     Ok(SessionUser {
                         id: r.get(0)?,
                         username: r.get(1)?,
                         display_name: r.get(2)?,
                         email: r.get(3)?,
                         groups: Vec::new(),
+                        mfa_enabled: totp || passkey,
                     })
                 },
             )
@@ -729,7 +929,11 @@ impl Store {
         email: &str,
     ) -> Result<i64, StoreError> {
         let now = crate::now();
-        let res = self.conn().query_row(
+        let conn = self.conn();
+        if !email.trim().is_empty() && Self::email_in_use_conn(&conn, email, None)? {
+            return Err(StoreError::EmailTaken);
+        }
+        let res = conn.query_row(
             "INSERT INTO users (username, password_hash, display_name, email, created_at, updated_at)
              VALUES (?1, '', ?2, ?3, ?4, ?4) RETURNING id",
             params![username, display_name, email, now],
@@ -764,6 +968,24 @@ impl Store {
     }
 
     pub fn throttle_fail(&self, username: &str, now: i64) -> Result<(), StoreError> {
+        self.throttle_fail_limit(
+            username,
+            now,
+            THROTTLE_THRESHOLD,
+            THROTTLE_LOCK_BASE_SECS,
+            THROTTLE_LOCK_MAX_SECS,
+        )
+    }
+
+    /// Generic failure counter used for account, IP, TOTP and client buckets.
+    pub fn throttle_fail_limit(
+        &self,
+        username: &str,
+        now: i64,
+        threshold: i64,
+        base_secs: i64,
+        max_secs: i64,
+    ) -> Result<(), StoreError> {
         let conn = self.conn();
         let existing: Option<(i64, i64)> = conn
             .query_row(
@@ -781,8 +1003,8 @@ impl Store {
                     fail_count
                 };
                 let n = base + 1;
-                let lock = if n >= THROTTLE_THRESHOLD {
-                    now + backoff_secs(n)
+                let lock = if n >= threshold {
+                    now + backoff_secs_limit(n, threshold, base_secs, max_secs)
                 } else {
                     0
                 };
@@ -805,6 +1027,94 @@ impl Store {
             params![username],
         )?;
         Ok(())
+    }
+
+    /// Clear all login/TOTP throttle buckets for one account.
+    pub fn clear_user_throttles(&self, username: &str, email: &str) -> Result<(), StoreError> {
+        let conn = self.conn();
+        for key in [
+            username.to_string(),
+            email.trim().to_lowercase(),
+            format!("totp:{username}"),
+        ] {
+            if key.is_empty() {
+                continue;
+            }
+            conn.execute("DELETE FROM throttles WHERE username = ?1", params![key])?;
+        }
+        Ok(())
+    }
+
+    pub fn purge_throttles(&self, before_ts: i64) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM throttles WHERE updated_at < ?1 AND locked_until <= ?1",
+            params![before_ts],
+        )?;
+        Ok(())
+    }
+
+    // ---- password reset tokens ----
+
+    pub fn put_password_reset(
+        &self,
+        token_hash: &str,
+        user_id: i64,
+        now: i64,
+        ttl_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO password_resets (token_hash, user_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash, user_id, now, now + ttl_secs],
+        )?;
+        Ok(())
+    }
+
+    pub fn peek_password_reset(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT user_id FROM password_resets WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Single-use: consumes the token and returns its user id.
+    pub fn consume_password_reset(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "DELETE FROM password_resets WHERE token_hash = ?1 AND expires_at > ?2 RETURNING user_id",
+                params![token_hash, now],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn delete_password_resets_for_user(&self, user_id: i64) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM password_resets WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_password_resets(&self, user_id: i64, since: i64) -> Result<i64, StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM password_resets WHERE user_id = ?1 AND created_at > ?2",
+            params![user_id, since],
+            |r| r.get(0),
+        )?)
     }
 
     // ---- audit ----
@@ -1080,15 +1390,39 @@ impl Store {
         Ok(())
     }
 
+    /// Peek a refresh token's original scope/resource (owned by `client_id`)
+    /// without marking it used, so scope validation can happen first.
+    pub fn refresh_token_info(
+        &self,
+        hash: &str,
+        client_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT scope, resource FROM refresh_tokens
+                 WHERE token_hash = ?1 AND client_id = ?2",
+                params![hash, client_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Rotation with reuse detection: a second use of a rotated token kills
-    /// every token for that user+client.
-    pub fn use_refresh_token(&self, hash: &str, now: i64) -> Result<RefreshOutcome, StoreError> {
+    /// every token for that user+client. The owning client is checked before
+    /// the token is marked used, so another client cannot burn it.
+    pub fn use_refresh_token(
+        &self,
+        hash: &str,
+        now: i64,
+        expected_client: &str,
+    ) -> Result<RefreshOutcome, StoreError> {
         let conn = self.conn();
         let row: Option<(i64, String, String, String, i64, i64)> = conn
             .query_row(
                 "SELECT user_id, client_id, scope, resource, expires_at, used
-                 FROM refresh_tokens WHERE token_hash = ?1",
-                params![hash],
+                 FROM refresh_tokens WHERE token_hash = ?1 AND client_id = ?2",
+                params![hash, expected_client],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -1284,6 +1618,11 @@ impl Store {
             "DELETE FROM magic_links WHERE expires_at < ?1",
             params![now],
         )?;
+        conn.execute(
+            "DELETE FROM password_resets WHERE expires_at < ?1",
+            params![now],
+        )?;
+        conn.execute("DELETE FROM email_otps WHERE expires_at < ?1", params![now])?;
         Ok(())
     }
 

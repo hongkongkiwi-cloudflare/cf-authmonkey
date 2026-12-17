@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Reset your password{% endblock %}
+{% block content %}
+<h1>Reset your password</h1>
+{% if !error.is_empty() %}
+<p class="error">{{ error }}</p>
+{% endif %}
+<p class="muted">Enter the e-mail address on your account. If it matches an account, we will send a one-time reset link valid for 15 minutes.</p>
+<form method="post" action="/login/reset">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="email">Email address</label>
+  <input id="email" type="email" name="email" autocomplete="email" required autofocus>
+  <button type="submit">Send reset link</button>
+</form>
+<p class="muted small"><a href="/login">Back to sign in</a></p>
+{% endblock %}

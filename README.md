@@ -32,13 +32,14 @@ designed to sit in front of everything on an OPNsense box. Part of the
 collection.
 
 This repository ships the standalone `authmonkey` service — a **forward-auth
-gate** (login portal, `/api/verify`, per-app group policies, external
-Google/GitHub/OIDC login sources, magic-link sign-in and email OTP codes), an
-**OAuth 2.1 / OIDC authorization server** (discovery, PKCE `/authorize`,
-`/token`, `/userinfo`, `/register`, RFC 7662 `/introspect`, RFC 7009 `/revoke`,
-EdDSA-signed JWT access and ID tokens with a JWKS), and a `/account`
-**self-service portal** (password, sessions, authorized apps, linked
-identities, TOTP 2FA and WebAuthn passkeys) — along with the
+gate** (login portal, `/api/verify`, per-app group + MFA policies, external
+Google/GitHub/OIDC login sources, magic-link sign-in, email OTP codes, and
+e-mail password reset), an **OAuth 2.1 / OIDC authorization server**
+(discovery, PKCE `/authorize`, `/token`, `/userinfo`, `/register`, RFC 7662
+`/introspect`, RFC 7009 `/revoke`, RP-initiated `/logout`, EdDSA-signed JWT
+access and ID tokens with a JWKS), and a `/account` **self-service portal**
+(password, recovery codes, sessions, authorized apps, linked identities,
+TOTP 2FA and WebAuthn passkeys) — along with the
 [os-authmonkey plugin](#opnsense-plugin) in [`plugin/`](plugin/) that wraps
 the service in OPNsense GUI pages. SAML is out of scope by design.
 
@@ -112,11 +113,14 @@ File (`--config PATH`, default `./authmonkey.toml`), overridden by
 | `public_url`           | `AUTHMONKEY_PUBLIC_URL`           | `http://127.0.0.1:7272`     | portal base URL, no path |
 | `cookie_domain`        | `AUTHMONKEY_COOKIE_DOMAIN`        | unset                       | parent domain for the session cookie and redirect allow-list |
 | `session_ttl_secs`     | `AUTHMONKEY_SESSION_TTL_SECS`     | `43200`                     | absolute session lifetime (min 300) |
+| `session_idle_secs`    | `AUTHMONKEY_SESSION_IDLE_SECS`    | `7200`                      | idle session lifetime (`0` disables idle expiry) |
 | `secure_cookies`       | `AUTHMONKEY_SECURE_COOKIES`       | `true` if `https://`, else `false` | sets `Secure` and uses the `__Secure-am_session` cookie name |
 | `audit_retention_days` | `AUTHMONKEY_AUDIT_RETENTION_DAYS` | `90`                        | prune audit rows older than N days on login (`0` keeps forever) |
 | `magic_links`          | `AUTHMONKEY_MAGIC_LINKS`          | `false`                     | enable magic-link e-mail login (requires `[smtp]` with `mode != "none"`) |
 | `email_otp`            | `AUTHMONKEY_EMAIL_OTP`            | `false`                     | enable 6-digit e-mail code login (requires `[smtp]` with `mode != "none"`) |
+| `password_reset`       | `AUTHMONKEY_PASSWORD_RESET`       | `false`                     | enable e-mail "forgot password" reset links (requires `[smtp]`) |
 | `passkeys`             | `AUTHMONKEY_PASSKEYS`             | `false`                     | enable WebAuthn/passkey sign-in and enrollment (needs a DNS `cookie_domain`) |
+| `require_mfa`          | `AUTHMONKEY_REQUIRE_MFA`          | `false`                     | require TOTP/passkey MFA for all gated hosts (per-policy override) |
 | `dynamic_registration` | `AUTHMONKEY_DYNAMIC_REGISTRATION` | `true`                      | enable RFC 7591 dynamic client registration (`/register`) |
 
 Structured sections (`[[sources]]`, `[[policies]]`, `[[clients]]`, `[smtp]`)
@@ -160,24 +164,30 @@ app1.example.com {
   HttpOnly, SameSite=Lax, Secure (auto by `public_url` scheme), parent-domain
   scoped so every app behind the gate shares the session.
 - Login: double-submit CSRF token, Origin check, per-account lockout with
-  exponential backoff (5 failures, 15 s doubling, 15 min cap), dummy hash
-  verification for unknown users so timing does not reveal account existence.
-  Argon2 overloads answer 503 without counting as failed attempts.
-- Disabled users fail closed, including mid-session; forward-auth identity
-  headers strip control characters from provider-supplied names and e-mails.
+  exponential backoff (5 failures, 15 s doubling, 15 min cap) shared across
+  username and e-mail identifiers, per-IP throttling, dummy hash verification
+  for unknown users so timing does not reveal account existence, and client
+  secret / DCR throttling. Argon2 overloads answer 503 without counting as
+  failed attempts.
+- Sessions expire on both an absolute TTL and an idle timeout; disabling an
+  account, changing/resetting its password, or resetting MFA revokes sessions
+  and OAuth tokens. Disabled users cannot exchange codes or refresh tokens.
+- TOTP codes are single-use per time step, failed TOTP attempts have a
+  persistent lockout, and enrollment issues eight single-use recovery codes.
+- Forward-auth identity headers strip control characters from provider-supplied
+  names and e-mails; MFA can be required globally or per policy.
 - Pages: strict CSP (`default-src 'none'; script-src 'self'`, no inline JS),
   nosniff, DENY frames, no-referrer; `no-store` on everything authenticated.
 - Audit table records login success/failure (with lockout and disabled-user
-  detail), OAuth logins, passkey/TOTP/OTP events, and logout, with automatic
-  retention pruning on login (`audit_retention_days`, default 90).
+  detail), OAuth logins, passkey/TOTP/OTP/recovery/reset events, admin actions,
+  and logout, with automatic retention pruning (`audit_retention_days`).
 - Redirect targets (`rd`) are validated to the cookie domain or a subdomain
   of it; absolute URLs with userinfo or backslashes are rejected.
 
-Remaining gaps: SAML (by design), unauthenticated forgotten-password reset
-flows (logged-in users can change their password at `/account`, and admins
-can reset passwords via the CLI or the OPNsense plugin GUI), and TOTP
-secrets are stored in the SQLite database without application-level
-encryption (protect the database file and backups accordingly).
+Remaining gaps: SAML (by design), OAuth JWT signing-key rotation, sender
+constrained tokens (DPoP/mTLS), and TOTP secrets are stored in the SQLite
+database without application-level encryption (protect the database file and
+backups accordingly).
 
 ## External login providers (Google, GitHub, any OIDC)
 
@@ -212,11 +222,13 @@ A `[[policies]]` entry binds a proxy host to the groups allowed through it:
 [[policies]]
 host = "admin.example.com"
 groups = ["admins"]
+require_mfa = true   # optional; defaults to the global require_mfa setting
 ```
 
-Unlisted hosts only require a valid session. Port suffixes on
-`X-Forwarded-Host` are ignored; the check runs inside `verify`, so it holds
-for every request through Caddy.
+Unlisted hosts only require a valid session (plus MFA if `require_mfa` is set).
+Port suffixes on `X-Forwarded-Host` are ignored; the check runs inside
+`verify`, so it holds for every request through Caddy. MFA-required denials
+return 403 JSON `{"error":"mfa_required"}`.
 
 ## Identity model (better-auth parity)
 
@@ -226,13 +238,17 @@ for every request through Caddy.
 | email/password (e-mail as identifier) | yes |
 | Google / GitHub / any OIDC IdP | yes (`[[sources]]`) |
 | magic-link e-mail login | yes (`magic_links` + `[smtp]`, single-use, 15 min) |
-| self-service portal | yes (`/account`: password, sessions, authorized apps, linked identities) |
+| self-service portal | yes (`/account`: password, recovery codes, sessions, authorized apps, linked identities) |
 | OAuth 2.1 / OIDC authorization server | yes (for MCP and any OAuth client) |
-| dynamic client registration (RFC 7591) | yes |
-| refresh-token rotation + reuse detection | yes |
-| TOTP 2FA (authenticator apps) | yes (enroll at /account/totp, challenge after password login) |
+| dynamic client registration (RFC 7591) | yes (rate-limit per IP) |
+| refresh-token rotation + reuse detection | yes (with scope narrowing) |
+| TOTP 2FA (authenticator apps) | yes (enroll at /account/totp, replay-safe, 8 recovery codes) |
 | passkeys/WebAuthn | yes (`passkeys = true` + a DNS `cookie_domain`) |
 | email OTP codes | yes (`email_otp = true` + `[smtp]`) |
+| password reset by e-mail | yes (`password_reset = true` + `[smtp]`) |
+| enforced MFA | yes (`require_mfa` global or per policy) |
+| session idle timeout | yes (`session_idle_secs`) |
+| admin user management | yes (`/admin`: create/edit/delete, enable, password reset, MFA reset, unlock, revoke) |
 
 ## OAuth/OIDC authorization server (the MCP story)
 
@@ -241,7 +257,7 @@ including MCP servers hosted by the other plugins:
 
 - `GET /.well-known/oauth-authorization-server` (and `/openid-configuration`)
   publishes authorization/token/userinfo/registration/introspection/
-  revocation endpoints and the JWKS URI,
+  revocation/logout endpoints and the JWKS URI,
   `code_challenge_methods_supported: ["S256"]` (MCP clients refuse
   servers without this), `id_token_signing_alg_values_supported: ["EdDSA"]`,
   and supported scopes.
@@ -249,11 +265,10 @@ including MCP servers hosted by the other plugins:
   account?" — and returns a code bound to the PKCE challenge (and any OIDC
   `nonce`). Consent is remembered per user+client until revoked.
 - `POST /token` implements `authorization_code` (PKCE enforced), `refresh_token`
-  (rotating, with reuse detection that revokes the whole family) and
-  `client_credentials` for confidential clients. Access tokens are
-  EdDSA-signed JWTs; when `openid` is requested the response also carries a
-  signed `id_token` whose claims include `aud`, `nonce`, and (per scope)
-  `email`/`name`.
+  (rotating with reuse detection and scope narrowing) and `client_credentials`
+  for confidential clients. Access tokens are EdDSA-signed JWTs with an `aud`
+  claim; when `openid` is requested the response also carries a signed
+  `id_token` whose claims include `aud`, `nonce`, and (per scope) `email`/`name`.
 - `GET /.well-known/jwks.json` publishes the Ed25519 public key for offline
   access/ID token verification.
 - `GET/POST /userinfo` validates the Bearer access token and returns the
@@ -265,6 +280,9 @@ including MCP servers hosted by the other plugins:
   `allow_introspect = true` on those clients.
 - `POST /revoke` (RFC 7009) revokes a token or its whole family, scoped to the
   client that owns it.
+- `GET/POST /logout` signs out, accepts `post_logout_redirect_uri`/`rd`
+  (validated to the cookie domain), and serves as the OIDC
+  `end_session_endpoint`.
 
 MCP server integration sketch (any language, from the MCP plugin):
 
@@ -282,24 +300,25 @@ when the user is disabled.
 
 `/account` (session required) shows profile, groups and:
 
-- change your own password (current password verified; other sessions are
-  signed out on success),
+- change your own password (current password verified; other sessions and
+  authorized app tokens are revoked on success),
 - list and sign out sessions (individually or everywhere),
 - list authorized applications and revoke them (this deletes the consent and
   all tokens for that user+client),
 - unlink external identities (refused if it would remove the last sign-in
   method: no local password, no other linked identity, no passkey),
-- enroll TOTP two-factor at `/account/totp`,
+- enroll TOTP two-factor at `/account/totp` (issues eight single-use recovery codes),
 - enroll and remove passkeys at `/account/passkeys`.
 
 ## Sign-in methods
 
-Password (with TOTP second factor when enrolled), passkeys (WebAuthn,
-`passkeys = true` + `cookie_domain` set), email magic links
-(`magic_links = true`), and email one-time codes (`email_otp = true`) —
-both need a working `smtp` relay (`mode = "none"` disables sending;
-`dev_echo = true` writes the link/code into the audit log instead of
-emailing, which is what the integration tests use).
+Password (with TOTP second factor or a recovery code when enrolled), passkeys
+(WebAuthn, `passkeys = true` + `cookie_domain` set), email magic links
+(`magic_links = true`), email one-time codes (`email_otp = true`), and
+forgot-password e-mail reset links (`password_reset = true`) — all mail methods
+need a working `smtp` relay (`mode = "none"` disables sending; `dev_echo = true`
+writes the link/code into the audit log instead of emailing, which is what the
+integration tests use).
 
 ## Database backup
 
@@ -341,16 +360,25 @@ validation only, cookies stay host-only).
 
 `/admin` (members of the `admins` group only) has the operator pages:
 
-- users with group add/remove (the `admins` group gates this page),
-- recent audit events (the last 100 entries),
-- OAuth clients: revoke DCR-registered clients, toggle `allow_introspect`.
+- create users (username, display name, e-mail, groups, password),
+- edit display name / e-mail, toggle enable/disable, reset password, reset
+  TOTP/recovery codes/passkeys, clear lockouts, revoke all sessions and app
+  tokens, delete users, and add/remove group memberships (the `admins` group
+  gates this page),
+- recent audit events (the last 150 entries),
+- OAuth clients: revoke clients, toggle `allow_introspect` and
+  `allow_client_credentials`.
+
+CLI equivalents: `authmonkey user add|passwd|enable|unlock|mfa-reset|sessions-revoke|rm|list [--json]`
+and `authmonkey --version`. `authmonkey check` also warns about missing secret
+environment variables.
 
 ## Tests and checks
 
 ```sh
 cargo test     # store + HTTP integration tests (tower oneshot, no network)
-cargo clippy   # clean
-cargo fmt      # formatted
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
 A live smoke pass: serve against a temp database, create a user, and walk

@@ -47,6 +47,7 @@ pub struct LoginTpl<'a> {
     pub magic_enabled: bool,
     pub passkey_enabled: bool,
     pub otp_enabled: bool,
+    pub reset_enabled: bool,
 }
 
 #[derive(Template)]
@@ -61,6 +62,7 @@ pub struct MessageTpl<'a> {
 pub struct LogoutTpl<'a> {
     pub username: &'a str,
     pub csrf: &'a str,
+    pub rd: &'a str,
 }
 
 #[derive(Template)]
@@ -102,6 +104,7 @@ pub struct AccountTpl<'a> {
     pub apps: &'a [AppView<'a>],
     pub links: &'a [LinkView<'a>],
     pub csrf: &'a str,
+    pub is_admin: bool,
 }
 
 #[derive(Template)]
@@ -128,6 +131,9 @@ pub struct TotpSetupTpl<'a> {
     pub secret: &'a str,
     pub uri: &'a str,
     pub csrf: &'a str,
+    /// Newly generated one-time recovery codes (shown once on enable).
+    pub recovery_codes: &'a [String],
+    pub recovery_remaining: i64,
 }
 
 /// Passkey management page (list + register + delete).
@@ -166,12 +172,30 @@ pub struct OtpVerifyTpl<'a> {
     pub error: &'a str,
 }
 
+/// "Email me a reset link" request page.
+#[derive(Template)]
+#[template(path = "reset_request.html")]
+pub struct ResetRequestTpl<'a> {
+    pub csrf: &'a str,
+    pub error: &'a str,
+}
+
+/// New-password form reached from a reset e-mail link.
+#[derive(Template)]
+#[template(path = "reset_password.html")]
+pub struct ResetPasswordTpl<'a> {
+    pub csrf: &'a str,
+    pub token: &'a str,
+    pub error: &'a str,
+}
+
 /// Admin console rows: one user with their groups.
 pub struct AdminUserView<'a> {
     pub username: &'a str,
     pub display: &'a str,
     pub email: &'a str,
     pub enabled: bool,
+    pub totp_enabled: bool,
     pub groups: &'a [String],
 }
 
@@ -193,6 +217,7 @@ pub struct AdminClientView<'a> {
     pub redirect_uris: &'a str,
     pub scopes: &'a str,
     pub allow_introspect: bool,
+    pub allow_client_credentials: bool,
 }
 
 /// /admin — operator pages (users+groups, audit, clients).

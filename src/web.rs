@@ -87,6 +87,14 @@ pub fn router(app: App) -> Router {
         )
         .route("/logout", get(logout_get).post(logout_post))
         .route(
+            "/login/reset",
+            get(crate::selfservice::reset_get).post(crate::selfservice::reset_post),
+        )
+        .route(
+            "/reset/{token}",
+            get(crate::selfservice::reset_form_get).post(crate::selfservice::reset_form_post),
+        )
+        .route(
             "/authorize",
             get(crate::issuer::authorize_get).post(crate::issuer::authorize_post),
         )
@@ -116,6 +124,17 @@ pub fn router(app: App) -> Router {
         .route("/admin", get(crate::admin::admin_page))
         .route("/admin/groups", post(crate::admin::groups_post))
         .route("/admin/clients", post(crate::admin::clients_post))
+        .route("/admin/users/create", post(crate::admin::users_create))
+        .route("/admin/users/delete", post(crate::admin::users_delete))
+        .route("/admin/users/password", post(crate::admin::users_password))
+        .route("/admin/users/toggle", post(crate::admin::users_toggle))
+        .route(
+            "/admin/users/mfa-reset",
+            post(crate::admin::users_mfa_reset),
+        )
+        .route("/admin/users/unlock", post(crate::admin::users_unlock))
+        .route("/admin/users/revoke", post(crate::admin::users_revoke))
+        .route("/admin/users/profile", post(crate::admin::users_profile))
         .route("/introspect", post(crate::issuer::introspect))
         .route("/revoke", post(crate::issuer::revoke))
         .route(
@@ -195,7 +214,31 @@ pub fn router(app: App) -> Router {
 
 pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     let store = Arc::new(Store::open(&cfg.database)?);
-    let app = build_app(cfg.clone(), store)?;
+    let app = build_app(cfg.clone(), Arc::clone(&store))?;
+    let maint_store = Arc::clone(&store);
+    let maint_cfg = cfg.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            tick.tick().await;
+            let now = crate::now();
+            if let Err(e) = maint_store.purge_expired_sessions(now) {
+                tracing::warn!(error = %format!("{e:#}"), "maintenance: purge sessions failed");
+            }
+            if let Err(e) = maint_store.purge_oauth(now) {
+                tracing::warn!(error = %format!("{e:#}"), "maintenance: purge oauth failed");
+            }
+            if let Err(e) = maint_store.purge_throttles(now - 7 * 86400) {
+                tracing::warn!(error = %format!("{e:#}"), "maintenance: purge throttles failed");
+            }
+            if maint_cfg.audit_retention_days > 0
+                && let Err(e) =
+                    maint_store.prune_audit(now - (maint_cfg.audit_retention_days * 86400) as i64)
+            {
+                tracing::warn!(error = %format!("{e:#}"), "maintenance: prune audit failed");
+            }
+        }
+    });
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!(
         listen = %cfg.listen,
@@ -277,7 +320,13 @@ pub(crate) async fn current_session(
         return Ok(None);
     }
     let hash = crypto::token_hash(&token).to_vec();
-    let user = app.store.session_user(&hash, crate::now())?;
+    let now = crate::now();
+    let user = app
+        .store
+        .session_user_idle(&hash, now, app.cfg.session_idle_secs())?;
+    if user.is_some() {
+        app.store.touch_session(&hash, now)?;
+    }
     Ok(user.map(|u| (u, hash)))
 }
 
@@ -297,8 +346,16 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> 
 
 fn remote_ip(headers: &HeaderMap) -> String {
     header_str(headers, &HeaderName::from_static("x-forwarded-for"))
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
         .unwrap_or("direct")
         .to_owned()
+}
+
+pub(crate) fn ip_throttle_key(headers: &HeaderMap) -> Option<String> {
+    let ip = remote_ip(headers);
+    (ip != "direct").then(|| format!("ip:{ip}"))
 }
 
 pub(crate) fn auth_cookie(
@@ -326,7 +383,7 @@ pub(crate) fn auth_cookie(
     b.build()
 }
 
-fn unset_cookie(cfg: &Config, name: &str) -> Cookie<'static> {
+pub(crate) fn unset_cookie(cfg: &Config, name: &str) -> Cookie<'static> {
     let mut b = Cookie::build((name.to_owned(), ""))
         .path("/")
         .http_only(true)
@@ -497,6 +554,7 @@ async fn login_get(
             magic_enabled: app.cfg.magic_enabled(),
             passkey_enabled: app.cfg.passkeys_enabled(),
             otp_enabled: app.cfg.email_otp_enabled(),
+            reset_enabled: app.cfg.password_reset_enabled(),
         },
         StatusCode::OK,
     )?;
@@ -536,59 +594,62 @@ async fn login_post(
     }
 
     let rd = safe_rd(form.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
-    let username = form.username.trim().to_lowercase();
+    let identifier = form.username.trim().to_lowercase();
     let now = crate::now();
 
-    if let Some(wait) = app.store.throttle_check(&username, now)? {
-        let sources: Vec<crate::templates::SourceLink> = app
-            .cfg
-            .sources
-            .iter()
-            .map(|s| crate::templates::SourceLink {
-                id: &s.id,
-                label: &s.label,
-            })
-            .collect();
-        let body = page(
-            LoginTpl {
-                rd: &rd,
-                rd_enc: &percent_encode(&rd),
-                csrf: form.csrf.as_deref().unwrap_or(""),
-                error: "",
-                retry_secs: wait.max(1) as u64,
-                sources: &sources,
-                magic_enabled: app.cfg.magic_enabled(),
-                passkey_enabled: app.cfg.passkeys_enabled(),
-                otp_enabled: app.cfg.email_otp_enabled(),
-            },
-            StatusCode::TOO_MANY_REQUESTS,
-        )?;
-        return Ok(body);
-    }
-
-    let known = if username.contains('@') {
+    let known = if identifier.contains('@') {
         app.store
-            .user_id_by_email(&username)?
+            .user_id_by_email(&identifier)?
             .map(|id| app.store.find_user_by_id(id))
             .transpose()?
             .flatten()
     } else {
-        app.store.find_user(&username)?
+        app.store.find_user(&identifier)?
     };
+    // Both username and e-mail sign-in for the same account share one
+    // throttle bucket; unknown identifiers use the submitted string.
+    let throttle_key = known
+        .as_ref()
+        .map(|u| u.username.clone())
+        .unwrap_or_else(|| identifier.clone());
+    let ip_key = ip_throttle_key(&headers);
+
+    if let Some(wait) = app.store.throttle_check(&throttle_key, now)? {
+        return Ok(locked_login_page(&app, &rd, form.csrf.as_deref(), wait));
+    }
+    if let Some(key) = &ip_key
+        && let Some(wait) = app.store.throttle_check(key, now)?
+    {
+        return Ok(message_page(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Sign in",
+            format!("Too many failed attempts from this address. Try again in {wait} seconds."),
+        ));
+    }
+
     let (hash, user_id, enabled) = match &known {
         Some(u) => (u.password_hash.clone(), Some(u.id), u.enabled),
         None => (app.dummy_hash.clone(), None, true),
     };
     if form.password.len() > MAX_PASSWORD_LEN {
         // Reject oversized input without spending an Argon2 run on it.
-        return Ok(deny_login(&app, &headers, form, rd, username, false));
+        return Ok(deny_login(
+            &app,
+            &headers,
+            form,
+            rd,
+            identifier,
+            throttle_key,
+            ip_key,
+            false,
+        ));
     }
 
     let password = std::mem::take(&mut form.password);
     match verify_bounded(&app, password, &hash).await {
         Verify::Pass if user_id.is_some() && enabled => {
             let user_auth = known.as_ref().expect("checked above");
-            app.store.throttle_clear(&username)?;
+            app.store.throttle_clear(&throttle_key)?;
             if user_auth.totp_enabled {
                 // Password verified; the factor challenge completes sign-in.
                 let csrf = crypto::hex(&crypto::random_token()?);
@@ -619,8 +680,12 @@ async fn login_post(
             let token_hash = crypto::token_hash(&token).to_vec();
             app.store
                 .create_session(id, &token_hash, now, app.cfg.session_ttl_secs as i64)?;
-            app.store
-                .audit("login_success", &username, &remote_ip(&headers), "")?;
+            app.store.audit(
+                "login_success",
+                &user_auth.username,
+                &remote_ip(&headers),
+                "",
+            )?;
             let jar = jar.add(auth_cookie(
                 &app.cfg,
                 app.cfg.cookie_name(),
@@ -636,27 +701,73 @@ async fn login_post(
         )),
         outcome => {
             let disabled = matches!(outcome, Verify::Pass) && known.is_some() && !enabled;
-            Ok(deny_login(&app, &headers, form, rd, username, disabled))
+            Ok(deny_login(
+                &app,
+                &headers,
+                form,
+                rd,
+                identifier,
+                throttle_key,
+                ip_key,
+                disabled,
+            ))
         }
+    }
+}
+
+fn locked_login_page(app: &App, rd: &str, csrf: Option<&str>, wait: i64) -> Response {
+    let sources: Vec<crate::templates::SourceLink> = app
+        .cfg
+        .sources
+        .iter()
+        .map(|s| crate::templates::SourceLink {
+            id: &s.id,
+            label: &s.label,
+        })
+        .collect();
+    match page(
+        LoginTpl {
+            rd,
+            rd_enc: &percent_encode(rd),
+            csrf: csrf.unwrap_or(""),
+            error: "",
+            retry_secs: wait.max(1) as u64,
+            sources: &sources,
+            magic_enabled: app.cfg.magic_enabled(),
+            passkey_enabled: app.cfg.passkeys_enabled(),
+            otp_enabled: app.cfg.email_otp_enabled(),
+            reset_enabled: app.cfg.password_reset_enabled(),
+        },
+        StatusCode::TOO_MANY_REQUESTS,
+    ) {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
     }
 }
 
 /// Throttle bump, audit entry, and the login form again with a generic error.
 /// Store failures are logged, never surfaced: an error response here would
 /// leak service health into a guessing oracle.
+#[allow(clippy::too_many_arguments)]
 fn deny_login(
     app: &Arc<App>,
     headers: &HeaderMap,
     form: LoginForm,
     rd: String,
-    username: String,
+    identifier: String,
+    throttle_key: String,
+    ip_key: Option<String>,
     disabled: bool,
 ) -> Response {
-    let _ = app.store.throttle_fail(&username, crate::now());
+    let now = crate::now();
+    let _ = app.store.throttle_fail(&throttle_key, now);
+    if let Some(key) = &ip_key {
+        let _ = app.store.throttle_fail_limit(key, now, 30, 15, 900);
+    }
     let detail = if disabled { "disabled" } else { "" };
     let _ = app
         .store
-        .audit("login_failed", &username, &remote_ip(headers), detail);
+        .audit("login_failed", &identifier, &remote_ip(headers), detail);
     let csrf = form.csrf.clone().unwrap_or_default();
     let sources: Vec<crate::templates::SourceLink> = app
         .cfg
@@ -678,6 +789,7 @@ fn deny_login(
             magic_enabled: app.cfg.magic_enabled(),
             passkey_enabled: app.cfg.passkeys_enabled(),
             otp_enabled: app.cfg.email_otp_enabled(),
+            reset_enabled: app.cfg.password_reset_enabled(),
         },
         StatusCode::UNAUTHORIZED,
     ) {
@@ -704,6 +816,19 @@ pub(crate) async fn verify_bounded(app: &App, password: String, phc: &str) -> Ve
     .await
     .unwrap_or(false);
     if ok { Verify::Pass } else { Verify::Fail }
+}
+
+/// Hash a new password under the same concurrency cap as verification.
+/// Returns None when all hashing slots are busy (caller answers 503).
+pub(crate) async fn hash_bounded(app: &App, password: String) -> Option<String> {
+    let permit = app.hash_permits.clone().try_acquire_owned().ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crypto::hash_password(password.as_bytes()).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 // ---- external sign-in sources ----
@@ -746,7 +871,7 @@ async fn oauth_begin(
     let (url, state, verifier) = {
         let app2 = Arc::clone(&app);
         let s2 = src.clone();
-        tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             let e = oauth::resolve(&app2.http, &app2.discovery, &s2)?;
             let state = crypto::hex(&crypto::random_token()?);
             let verifier = oauth::new_verifier()?;
@@ -754,9 +879,20 @@ async fn oauth_begin(
             Ok::<_, anyhow::Error>((url, state, verifier))
         })
         .await
-        .map_err(AppError::from)??
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                tracing::error!(source = %src.id, error = %format!("{e:#}"), "OAuth source setup failed");
+                return Ok(message_page(
+                    StatusCode::BAD_GATEWAY,
+                    "Sign in",
+                    "This sign-in provider is currently unavailable.".into(),
+                ));
+            }
+            Err(e) => return Err(AppError::from(e)),
+        }
     };
-    let payload = oauth::encode_state_cookie(&id, &state, &verifier, &rd);
+    let payload = oauth::encode_state_cookie(&app.pending_key, &id, &state, &verifier, &rd);
     let jar = jar.add(auth_cookie(
         &app.cfg,
         oauth::OAUTH_COOKIE,
@@ -787,7 +923,8 @@ async fn oauth_callback(
             "Expired or missing sign-in attempt; start again.".into(),
         ));
     };
-    let Some((cookie_id, state, verifier, rd)) = oauth::decode_state_cookie(&raw) else {
+    let Some((cookie_id, state, verifier, rd)) = oauth::decode_state_cookie(&app.pending_key, &raw)
+    else {
         return Ok(message_page(
             StatusCode::BAD_REQUEST,
             "Sign in",
@@ -918,17 +1055,13 @@ fn pending_mint(
     let exp = crate::now() + 300;
     let payload = format!("{user_id}|{exp}|{tries}|{csrf}|{rd}");
     let b64 = URL_SAFE_NO_PAD.encode(payload.as_bytes());
-    let mut material = app.pending_key.clone();
-    material.extend_from_slice(b64.as_bytes());
-    let sig = crypto::hex(&crypto::token_hash(&material));
+    let sig = crypto::hex(&crypto::hmac_sha256(&app.pending_key, b64.as_bytes()));
     Ok(format!("{b64}.{sig}"))
 }
 
 fn pending_parse(app: &App, value: &str) -> Option<PendingLogin> {
     let (b64, sig) = value.split_once('.')?;
-    let mut material = app.pending_key.clone();
-    material.extend_from_slice(b64.as_bytes());
-    let expected = crypto::hex(&crypto::token_hash(&material));
+    let expected = crypto::hex(&crypto::hmac_sha256(&app.pending_key, b64.as_bytes()));
     if !bool::from(sig.as_bytes().ct_eq(expected.as_bytes())) {
         return None;
     }
@@ -1022,22 +1155,48 @@ async fn totp_challenge_post(
         // Factor was disabled mid-flight; finish the sign-in without it.
         return finish_session(app, jar, pending, user.id, user.username).await;
     };
+    let now = crate::now();
+    let totp_key = format!("totp:{}", user.username);
+    if let Some(wait) = app.store.throttle_check(&totp_key, now)? {
+        return Ok(message_page(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Sign in",
+            format!("Too many wrong codes. Try again in {wait} seconds."),
+        ));
+    }
     let code = f.code.unwrap_or_default();
-    if crypto::totp_verify(&secret, &code, crate::now()) {
-        app.store
-            .audit("login_totp_success", &user.username, "", "")?;
+    let mut factor_used = "";
+    if let Some(step) = crypto::totp_match(&secret, &code, now)
+        && app.store.consume_totp_step(&user.username, step as i64)?
+    {
+        factor_used = "totp";
+    } else if let Some(hash) = crypto::recovery_code_hash(&code)
+        && app.store.consume_recovery_code(user.id, &hash)?
+    {
+        factor_used = "recovery";
+    }
+    if !factor_used.is_empty() {
+        let event = if factor_used == "recovery" {
+            "login_recovery_success"
+        } else {
+            "login_totp_success"
+        };
+        app.store.audit(event, &user.username, "", "")?;
         return finish_session(app, jar, pending, user.id, user.username).await;
     }
+    let _ = app.store.throttle_fail_limit(&totp_key, now, 5, 15, 900);
     pending.tries += 1;
-    if pending.tries >= 5 {
+    let locked = app.store.throttle_check(&totp_key, now)?;
+    if pending.tries >= 5 || locked.is_some() {
         let jar = jar.remove(unset_cookie(&app.cfg, TOTP_COOKIE));
         let _ = app
             .store
             .audit("login_totp_failed", &user.username, "", "locked out");
+        let wait = locked.unwrap_or(1);
         let body = message_page(
             StatusCode::TOO_MANY_REQUESTS,
             "Sign in",
-            "Too many wrong codes. Start the sign-in again.".into(),
+            format!("Too many wrong codes. Start the sign-in again in {wait} seconds."),
         );
         return Ok((jar, body).into_response());
     }
@@ -1053,7 +1212,7 @@ async fn totp_challenge_post(
     let body = page(
         TotpTpl {
             csrf: &pending.csrf,
-            error: "Invalid code.",
+            error: "Invalid or already-used code.",
         },
         StatusCode::UNAUTHORIZED,
     )?;
@@ -1069,6 +1228,7 @@ async fn finish_session(
 ) -> Result<Response, AppError> {
     let now = crate::now();
     app.store.throttle_clear(&username)?;
+    app.store.throttle_clear(&format!("totp:{username}"))?;
     app.store.purge_expired_sessions(now)?;
     app.store.purge_oauth(now)?;
     if app.cfg.audit_retention_days > 0 {
@@ -1079,7 +1239,7 @@ async fn finish_session(
     let token_hash = crypto::token_hash(&token).to_vec();
     app.store
         .create_session(user_id, &token_hash, now, app.cfg.session_ttl_secs as i64)?;
-    app.store.audit("login_success", &username, "", "totp")?;
+    app.store.audit("login_success", &username, "", "mfa")?;
     let jar = jar.remove(unset_cookie(&app.cfg, TOTP_COOKIE));
     let jar = jar.add(auth_cookie(
         &app.cfg,
@@ -1091,15 +1251,30 @@ async fn finish_session(
     Ok((jar, Redirect::to(rd.as_str())).into_response())
 }
 
-async fn logout_get(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Response, AppError> {
+#[derive(Deserialize)]
+pub struct LogoutQuery {
+    pub rd: Option<String>,
+    pub post_logout_redirect_uri: Option<String>,
+}
+
+async fn logout_get(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Query(q): Query<LogoutQuery>,
+) -> Result<Response, AppError> {
     let Some((user, token_hash)) = current_session(&app, &jar).await? else {
         return Ok(Redirect::to("/login").into_response());
     };
     let csrf = app.store.session_csrf(&token_hash)?;
+    let rd = safe_rd(
+        q.rd.or(q.post_logout_redirect_uri).as_deref().unwrap_or(""),
+        app.cfg.cookie_domain(),
+    );
     page(
         LogoutTpl {
             username: &user.username,
             csrf: &csrf,
+            rd: &rd,
         },
         StatusCode::OK,
     )
@@ -1108,6 +1283,7 @@ async fn logout_get(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Respo
 #[derive(Deserialize)]
 pub struct LogoutForm {
     pub csrf: Option<String>,
+    pub rd: Option<String>,
 }
 
 async fn logout_post(
@@ -1130,6 +1306,10 @@ async fn logout_post(
     app.store.delete_session(&token_hash)?;
     app.store.audit("logout", &user.username, "", "")?;
     let jar = jar.remove(unset_cookie(&app.cfg, app.cfg.cookie_name()));
+    let rd = safe_rd(form.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
+    if rd != "/" {
+        return Ok((jar, Redirect::to(rd.as_str())).into_response());
+    }
     let body = page(SignedOutTpl, StatusCode::OK)?;
     Ok((jar, body).into_response())
 }
@@ -1154,28 +1334,29 @@ async fn verify(
         // Only the trusted proxy should ever call this endpoint.
         return Ok((StatusCode::BAD_REQUEST, "missing X-Forwarded-Host").into_response());
     };
-    let Some((user, token_hash)) = current_session(&app, &jar).await? else {
+    let Some((user, _token_hash)) = current_session(&app, &jar).await? else {
         return Ok(unauthenticated(&app.cfg, &headers, fwd_host));
     };
-    // Per-app policy: the host must be covered by a matching group.
-    if let Some(policy) = app.cfg.policy_for(fwd_host) {
+    // Per-app policy: the host must be covered by a matching group, and
+    // optionally MFA (TOTP or passkey) must be enrolled.
+    let policy = app.cfg.policy_for(fwd_host);
+    if let Some(policy) = policy {
         let allowed = policy
             .groups
             .iter()
             .any(|g| user.groups.iter().any(|ug| ug.eq_ignore_ascii_case(g)));
         if !allowed {
             tracing::info!(host = fwd_host, user = %user.username, "verify denied by policy");
-            let mut resp = (StatusCode::FORBIDDEN, "{\"error\":\"forbidden\"}").into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            return Ok(resp);
+            return Ok(verify_denied("forbidden"));
         }
     }
-    app.store.touch_session(&token_hash, crate::now())?;
+    let require_mfa = policy
+        .and_then(|p| p.require_mfa)
+        .unwrap_or_else(|| app.cfg.mfa_required());
+    if require_mfa && !user.mfa_enabled {
+        tracing::info!(host = fwd_host, user = %user.username, "verify denied: MFA required");
+        return Ok(verify_denied("mfa_required"));
+    }
     let groups = user.groups.join(",");
     // Identity travels in headers (Caddy-style proxies) and in a JSON body
     // (proxies whose subrequest client only exposes the body, e.g. HAProxy).
@@ -1210,6 +1391,22 @@ async fn verify(
 
 /// Caddy copies this response back to the client: browsers get a redirect to
 /// the portal, API clients get a bare 401.
+fn verify_denied(error: &str) -> Response {
+    let mut resp = (
+        StatusCode::FORBIDDEN,
+        serde_json::json!({ "error": error }).to_string(),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Caddy copies this response back to the client: browsers get a redirect to
 fn unauthenticated(cfg: &Config, headers: &HeaderMap, fwd_host: &str) -> Response {
     let method = header_str(headers, &HeaderName::from_static("x-forwarded-method"))
         .or_else(|| header_str(headers, &HeaderName::from_static("x-original-method")))

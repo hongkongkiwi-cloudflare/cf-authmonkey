@@ -4,45 +4,113 @@
 <h1>Admin console</h1>
 <p class="muted">Signed in as {{ username }}. Members of the <code>admins</code> group only.</p>
 
+<h2>Create user</h2>
+<form method="post" action="/admin/users/create" class="grid-form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="cu_username">Username</label>
+  <input id="cu_username" type="text" name="username" placeholder="a-z0-9._-" maxlength="64" required>
+  <label for="cu_display">Display name</label>
+  <input id="cu_display" type="text" name="display" maxlength="200">
+  <label for="cu_email">Email</label>
+  <input id="cu_email" type="email" name="email" maxlength="254">
+  <label for="cu_groups">Groups</label>
+  <input id="cu_groups" type="text" name="groups" placeholder="admins, staff">
+  <label for="cu_password">Password</label>
+  <input id="cu_password" type="password" name="password" minlength="8" maxlength="1024" autocomplete="new-password" required>
+  <button type="submit">Create user</button>
+</form>
+
 <h2>Users and groups</h2>
+<div class="table-wrap">
 <table>
-  <tr><th>User</th><th>Display</th><th>Email</th><th>Status</th><th>Groups</th><th>Add group</th><th></th></tr>
-{% for u in users %}
+  <thead><tr><th>User</th><th>Display</th><th>Email</th><th>Status</th><th>2FA</th><th>Groups</th><th>Add group</th><th>Actions</th></tr></thead>
+  <tbody>
+  {% for u in users %}
   <tr>
     <td><code>{{ u.username }}</code></td>
     <td>{{ u.display }}</td>
     <td>{{ u.email }}</td>
-    <td>{% if u.enabled %}enabled{% else %}disabled{% endif %}</td>
+    <td>{% if u.enabled %}<span class="ok">enabled</span>{% else %}<span class="error">disabled</span>{% endif %}</td>
+    <td>{% if u.totp_enabled %}TOTP{% else %}none{% endif %}</td>
     <td>
-{% for g in u.groups %}
+      {% for g in u.groups %}
       <form method="post" action="/admin/groups" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <input type="hidden" name="username" value="{{ u.username }}">
         <input type="hidden" name="group" value="{{ g }}">
         <input type="hidden" name="action" value="remove">
-        <code>{{ g }}</code> <button type="submit">✕</button>
+        <code>{{ g }}</code> <button type="submit" class="small">✕</button>
       </form>
-{% endfor %}
+      {% endfor %}
     </td>
     <td>
       <form method="post" action="/admin/groups" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <input type="hidden" name="username" value="{{ u.username }}">
         <input type="hidden" name="action" value="add">
-        <input type="text" name="group" placeholder="group" size="10" required>
-        <button type="submit">Add</button>
+        <input type="text" name="group" placeholder="group" size="8" aria-label="New group name" required>
+        <button type="submit" class="small">Add</button>
       </form>
     </td>
-    <td></td>
+    <td class="actions">
+      <form method="post" action="/admin/users/toggle" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="username" value="{{ u.username }}">
+        <input type="hidden" name="enabled" value="{% if u.enabled %}0{% else %}1{% endif %}">
+        <button type="submit" class="small secondary">{% if u.enabled %}Disable{% else %}Enable{% endif %}</button>
+      </form>
+      <form method="post" action="/admin/users/password" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="username" value="{{ u.username }}">
+        <input type="password" name="password" placeholder="new password" minlength="8" maxlength="1024" size="10" autocomplete="new-password" aria-label="New password for {{ u.username }}" required>
+        <button type="submit" class="small">Reset password</button>
+      </form>
+      <form method="post" action="/admin/users/mfa-reset" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="username" value="{{ u.username }}">
+        <button type="submit" class="small secondary">Reset MFA</button>
+      </form>
+      <form method="post" action="/admin/users/unlock" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="username" value="{{ u.username }}">
+        <button type="submit" class="small secondary">Unlock</button>
+      </form>
+      <form method="post" action="/admin/users/revoke" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="username" value="{{ u.username }}">
+        <button type="submit" class="small secondary">Revoke sessions</button>
+      </form>
+      <form method="post" action="/admin/users/delete" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="username" value="{{ u.username }}">
+        <button type="submit" class="small danger">Delete</button>
+      </form>
+    </td>
   </tr>
-{% endfor %}
+  {% endfor %}
+  </tbody>
 </table>
-<p class="muted small">Membership changes apply to the next sign-in and to policies evaluated live.</p>
+</div>
+
+<h2>Edit user profile</h2>
+<form method="post" action="/admin/users/profile" class="grid-form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="up_username">Username</label>
+  <input id="up_username" type="text" name="username" maxlength="64" required>
+  <label for="up_display">Display name</label>
+  <input id="up_display" type="text" name="display" maxlength="200">
+  <label for="up_email">Email</label>
+  <input id="up_email" type="email" name="email" maxlength="254">
+  <button type="submit">Update profile</button>
+</form>
+<p class="muted small">Membership changes apply live to policies; disabling an account also revokes its sessions and tokens.</p>
 
 <h2>OAuth clients</h2>
+<div class="table-wrap">
 <table>
-  <tr><th>Client</th><th>Name</th><th>Origin</th><th>Redirect URIs</th><th>Scopes</th><th>Introspect</th><th></th></tr>
-{% for c in clients %}
+  <thead><tr><th>Client</th><th>Name</th><th>Origin</th><th>Redirect URIs</th><th>Scopes</th><th>Introspect</th><th>Client credentials</th><th></th></tr></thead>
+  <tbody>
+  {% for c in clients %}
   <tr>
     <td><code>{{ c.id }}</code></td>
     <td>{{ c.name }}</td>
@@ -50,29 +118,39 @@
     <td class="small">{{ c.redirect_uris }}</td>
     <td class="small">{{ c.scopes }}</td>
     <td>{% if c.allow_introspect %}yes{% else %}no{% endif %}</td>
-    <td>
+    <td>{% if c.allow_client_credentials %}yes{% else %}no{% endif %}</td>
+    <td class="actions">
       <form method="post" action="/admin/clients" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <input type="hidden" name="client_id" value="{{ c.id }}">
         <input type="hidden" name="action" value="toggle_introspect">
-        <button type="submit">Toggle introspect</button>
+        <button type="submit" class="small">Toggle introspect</button>
+      </form>
+      <form method="post" action="/admin/clients" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="client_id" value="{{ c.id }}">
+        <input type="hidden" name="action" value="toggle_credentials">
+        <button type="submit" class="small">Toggle credentials</button>
       </form>
       <form method="post" action="/admin/clients" class="inline">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <input type="hidden" name="client_id" value="{{ c.id }}">
         <input type="hidden" name="action" value="revoke">
-        <button type="submit">Revoke</button>
+        <button type="submit" class="small danger">Revoke</button>
       </form>
     </td>
   </tr>
-{% endfor %}
+  {% endfor %}
+  </tbody>
 </table>
-<p class="muted small">Revoking deletes the client row and all its tokens. DCR-registered clients (origin <code>dcr</code>) should be reviewed before they are trusted.</p>
+</div>
+<p class="muted small">Revoking deletes the client row and all its tokens. Config-pinned clients are re-added on restart; DCR-registered clients (origin <code>dcr</code>) stay removed.</p>
 
-<h2>Audit log (latest 100)</h2>
+<h2>Audit log (latest 150)</h2>
+<div class="table-wrap">
 <table class="audit">
   <tr><th>#</th><th>When</th><th>Event</th><th>User</th><th>Source</th><th>Detail</th></tr>
-{% for a in audit %}
+  {% for a in audit %}
   <tr>
     <td>{{ a.id }}</td>
     <td>{{ a.ts }}</td>
@@ -81,7 +159,8 @@
     <td>{{ a.source }}</td>
     <td class="small">{{ a.detail }}</td>
   </tr>
-{% endfor %}
+  {% endfor %}
 </table>
+</div>
 <p><a href="/account">Back to account</a></p>
 {% endblock %}

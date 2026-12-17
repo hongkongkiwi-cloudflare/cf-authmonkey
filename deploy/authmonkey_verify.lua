@@ -22,6 +22,72 @@ local function str(value)
     return tostring(v)
 end
 
+-- Extract a string member from a flat JSON object with proper escape
+-- decoding. A regex/pattern match truncates values containing quotes.
+local function json_string(body, key)
+    local needle = '"' .. key .. '":'
+    local pos = body:find(needle, 1, true)
+    if not pos then
+        return nil
+    end
+    local i = pos + #needle
+    while i <= #body and body:sub(i, i):match("%s") do
+        i = i + 1
+    end
+    if body:sub(i, i) ~= '"' then
+        return nil
+    end
+    i = i + 1
+    local out = {}
+    while i <= #body do
+        local c = body:sub(i, i)
+        if c == '"' then
+            return table.concat(out)
+        elseif c == "\\" then
+            i = i + 1
+            local e = body:sub(i, i)
+            if e == '"' or e == "\\" or e == "/" then
+                out[#out + 1] = e
+            elseif e == "b" then
+                out[#out + 1] = "\b"
+            elseif e == "f" then
+                out[#out + 1] = "\f"
+            elseif e == "n" then
+                out[#out + 1] = "\n"
+            elseif e == "r" then
+                out[#out + 1] = "\r"
+            elseif e == "t" then
+                out[#out + 1] = "\t"
+            elseif e == "u" then
+                local code = tonumber(body:sub(i + 1, i + 4), 16)
+                if code then
+                    if code < 0x80 then
+                        out[#out + 1] = string.char(code)
+                    elseif code < 0x800 then
+                        out[#out + 1] = string.char(
+                            0xC0 + math.floor(code / 0x40),
+                            0x80 + (code % 0x40)
+                        )
+                    else
+                        out[#out + 1] = string.char(
+                            0xE0 + math.floor(code / 0x1000),
+                            0x80 + (math.floor(code / 0x40) % 0x40),
+                            0x80 + (code % 0x40)
+                        )
+                    end
+                end
+                i = i + 4
+            else
+                out[#out + 1] = e
+            end
+        else
+            out[#out + 1] = c
+        end
+        i = i + 1
+    end
+    return nil
+end
+
 core.register_action("authmonkey_verify", { "http-req" }, function(txn)
     local headers = {}
     local function h(name, value)
@@ -32,6 +98,7 @@ core.register_action("authmonkey_verify", { "http-req" }, function(txn)
     h("x-forwarded-host", str(txn.sf:req_fhdr("host")))
     h("x-forwarded-method", str(txn.sf:method()))
     h("x-forwarded-proto", "http")
+    h("x-forwarded-for", str(txn.sf:req_fhdr("x-forwarded-for")))
     h("x-forwarded-uri", str(txn.sf:path()))
     h("accept", str(txn.sf:req_fhdr("accept")))
     h("cookie", str(txn.sf:req_fhdr("cookie")))
@@ -55,10 +122,10 @@ core.register_action("authmonkey_verify", { "http-req" }, function(txn)
     txn:set_var("req.am_ok", 1)
     local body = tostring(res.body or "")
     local identity = {
-        ["x-remote-user"] = body:match('"sub":"([^"]*)"'),
-        ["x-remote-name"] = body:match('"name":"([^"]*)"'),
-        ["x-remote-email"] = body:match('"email":"([^"]*)"'),
-        ["x-remote-groups"] = body:match('"groups":"([^"]*)"'),
+        ["x-remote-user"] = json_string(body, "sub"),
+        ["x-remote-name"] = json_string(body, "name"),
+        ["x-remote-email"] = json_string(body, "email"),
+        ["x-remote-groups"] = json_string(body, "groups"),
     }
     for name, value in pairs(identity) do
         if value and value ~= "" then

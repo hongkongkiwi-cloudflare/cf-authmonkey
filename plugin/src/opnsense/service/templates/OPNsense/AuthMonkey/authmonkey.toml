@@ -5,10 +5,16 @@ public_url = "{{ OPNsense.AuthMonkey.general.public_url }}"
 cookie_domain = "{{ OPNsense.AuthMonkey.general.cookie_domain }}"
 {% endif %}
 session_ttl_secs = {{ OPNsense.AuthMonkey.general.session_ttl }}
+session_idle_secs = {{ OPNsense.AuthMonkey.general.session_idle }}
 {% if OPNsense.AuthMonkey.general.secure_cookies == '1' %}
 secure_cookies = true
 {% else %}
 secure_cookies = false
+{% endif %}
+{% if OPNsense.AuthMonkey.general.require_mfa == '1' %}
+require_mfa = true
+{% else %}
+require_mfa = false
 {% endif %}
 audit_retention_days = 90
 

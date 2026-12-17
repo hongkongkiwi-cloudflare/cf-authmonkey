@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Form, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use serde::Deserialize;
@@ -13,7 +13,8 @@ use subtle::ConstantTimeEq;
 use crate::crypto;
 use crate::smtp;
 use crate::templates::{
-    AccountTpl, AppView, LinkView, MagicTpl, OtpRequestTpl, OtpVerifyTpl, SessView,
+    AccountTpl, AppView, LinkView, MagicTpl, OtpRequestTpl, OtpVerifyTpl, ResetPasswordTpl,
+    ResetRequestTpl, SessView, TotpSetupTpl,
 };
 use crate::web::{
     App, AppError, auth_cookie, current_session, message_page, page, percent_encode, safe_rd,
@@ -21,6 +22,22 @@ use crate::web::{
 
 const MAGIC_TTL_SECS: i64 = 900;
 const MAGIC_PER_HOUR: i64 = 3;
+const RESET_TTL_SECS: i64 = 900;
+const RESET_PER_HOUR: i64 = 3;
+
+/// Shared per-IP cap for unauthenticated mail-sending endpoints.
+fn mail_ip_limit(app: &App, headers: &HeaderMap, bucket: &str, now: i64) -> Result<bool, AppError> {
+    let Some(ip_key) = crate::web::ip_throttle_key(headers) else {
+        return Ok(true);
+    };
+    let key = format!("{bucket}:{}", ip_key.trim_start_matches("ip:"));
+    if let Some(wait) = app.store.throttle_check(&key, now)? {
+        let _ = wait;
+        return Ok(false);
+    }
+    let _ = app.store.throttle_fail_limit(&key, now, 10, 900, 900);
+    Ok(true)
+}
 
 fn ct_eq_str(a: &str, b: &str) -> bool {
     bool::from(a.trim().as_bytes().ct_eq(b.as_bytes()))
@@ -98,6 +115,7 @@ pub async fn account(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Resp
         .iter()
         .map(|(source, email)| LinkView { source, email })
         .collect();
+    let is_admin = user.groups.iter().any(|g| g == "admins");
     page(
         AccountTpl {
             username: &user.username,
@@ -108,6 +126,7 @@ pub async fn account(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Resp
             apps: &app_views,
             links: &link_views,
             csrf: &csrf,
+            is_admin,
         },
         StatusCode::OK,
     )
@@ -188,17 +207,22 @@ pub async fn password_post(
             "New password must be 8-1024 characters.".into(),
         ));
     }
-    let hash = tokio::task::spawn_blocking(move || crypto::hash_password(new.as_bytes()))
-        .await
-        .map_err(AppError::from)??;
+    let Some(hash) = crate::web::hash_bounded(&app, new).await else {
+        return Ok(message_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Password",
+            "The server is busy right now. Wait a moment and try again.".into(),
+        ));
+    };
     app.store.set_password(&user.username, &hash)?;
     app.store.delete_other_sessions(user.id, &token_hash)?;
+    app.store.revoke_all_user_tokens(user.id)?;
     app.store
         .audit("password_changed", &user.username, "", "")?;
     Ok(message_page(
         StatusCode::OK,
         "Password",
-        "Password updated. Your other sessions were signed out.".into(),
+        "Password updated. Your other sessions and authorized apps were signed out.".into(),
     ))
 }
 
@@ -366,12 +390,15 @@ pub async fn totp_setup(State(app): State<Arc<App>>, jar: CookieJar) -> Result<R
         "otpauth://totp/AuthMonkey:{}?secret={}&issuer=AuthMonkey",
         user.username, secret
     );
+    let recovery_remaining = app.store.count_unused_recovery_codes(user.id)?;
     page(
-        crate::templates::TotpSetupTpl {
+        TotpSetupTpl {
             enabled,
             secret: &secret,
             uri: &uri,
             csrf: &csrf,
+            recovery_codes: &[],
+            recovery_remaining,
         },
         StatusCode::OK,
     )
@@ -406,16 +433,45 @@ pub async fn totp_enable(
             "No pending enrollment; reload the page.".into(),
         ));
     };
-    if !crypto::totp_verify(&secret, f.code.as_deref().unwrap_or(""), crate::now()) {
+    let now = crate::now();
+    let Some(step) = crypto::totp_match(&secret, f.code.as_deref().unwrap_or(""), now) else {
         return Ok(message_page(
             StatusCode::BAD_REQUEST,
             "Two-factor",
             "That code did not match. Check your app and its clock, then try again.".into(),
         ));
-    }
+    };
     app.store.set_totp_enabled(&user.username, true)?;
-    app.store.audit("totp_enabled", &user.username, "", "")?;
-    Ok(Redirect::to("/account/totp").into_response())
+    app.store.consume_totp_step(&user.username, step as i64)?;
+    let mut codes = Vec::with_capacity(8);
+    let mut hashes = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let code =
+            crypto::recovery_code().ok_or_else(|| AppError::from(anyhow::anyhow!("random")))?;
+        let hash = crypto::recovery_code_hash(&code)
+            .ok_or_else(|| AppError::from(anyhow::anyhow!("recovery hash")))?;
+        hashes.push(hash);
+        codes.push(code);
+    }
+    app.store.replace_recovery_codes(user.id, &hashes)?;
+    app.store
+        .audit("totp_enabled", &user.username, "", "recovery codes issued")?;
+    let uri = format!(
+        "otpauth://totp/AuthMonkey:{}?secret={}&issuer=AuthMonkey",
+        user.username, secret
+    );
+    let body = page(
+        TotpSetupTpl {
+            enabled: true,
+            secret: &secret,
+            uri: &uri,
+            csrf: f.csrf.as_deref().unwrap_or(""),
+            recovery_codes: &codes,
+            recovery_remaining: codes.len() as i64,
+        },
+        StatusCode::OK,
+    )?;
+    Ok(body)
 }
 
 pub async fn totp_disable(
@@ -437,6 +493,273 @@ pub async fn totp_disable(
     app.store.set_totp_enabled(&user.username, false)?;
     app.store.audit("totp_disabled", &user.username, "", "")?;
     Ok(Redirect::to("/account/totp").into_response())
+}
+
+// ---- password reset by e-mail ----
+
+#[derive(Deserialize)]
+pub struct ResetRequestForm {
+    pub email: Option<String>,
+    pub csrf: Option<String>,
+}
+
+fn cookie_csrf_ok(jar: &CookieJar, form_csrf: Option<&str>) -> bool {
+    let cookie_csrf = jar
+        .get(crate::web::CSRF_COOKIE)
+        .map(|c| c.value().to_owned());
+    match (cookie_csrf.as_deref(), form_csrf) {
+        (Some(a), Some(b)) => ct_eq_str(b, a),
+        _ => false,
+    }
+}
+
+pub async fn reset_get(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Response, AppError> {
+    if !app.cfg.password_reset_enabled() {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Reset password",
+            "Password reset is not enabled on this server.".into(),
+        ));
+    }
+    let csrf = crypto::hex(&crypto::random_token()?);
+    let jar = jar.add(auth_cookie(
+        &app.cfg,
+        crate::web::CSRF_COOKIE,
+        &csrf,
+        crate::web::LOGIN_CSRF_TTL,
+    ));
+    let body = page(
+        ResetRequestTpl {
+            csrf: &csrf,
+            error: "",
+        },
+        StatusCode::OK,
+    )?;
+    Ok((jar, body).into_response())
+}
+
+pub async fn reset_post(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Form(f): Form<ResetRequestForm>,
+) -> Result<Response, AppError> {
+    if !cookie_csrf_ok(&jar, f.csrf.as_deref()) {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Reset password",
+            "Missing or invalid CSRF token. Reload the page and try again.".into(),
+        ));
+    }
+    if !app.cfg.password_reset_enabled() {
+        return Ok(message_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Reset password",
+            "Password reset is not enabled on this server.".into(),
+        ));
+    }
+    let now = crate::now();
+    if !mail_ip_limit(&app, &headers, "reset-ip", now)? {
+        return Ok(message_page(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Reset password",
+            "Too many reset requests from this address. Try again later.".into(),
+        ));
+    }
+    let Some(smtp_cfg) = app.cfg.smtp.clone() else {
+        return Ok(message_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Reset password",
+            "No mail relay is configured.".into(),
+        ));
+    };
+    let email = f.email.unwrap_or_default().trim().to_lowercase();
+    if email.is_empty() || email.len() > 254 || !email.contains('@') {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Reset password",
+            "Enter a valid email address.".into(),
+        ));
+    }
+    if let Some((user_id, true)) = app.store.user_by_email_any(&email)?
+        && let Some(user) = app.store.find_user_by_id(user_id)?
+        && !user.email.is_empty()
+        && app.store.count_password_resets(user_id, now - 3600)? < RESET_PER_HOUR
+    {
+        let token = crypto::hex(&crypto::random_token()?);
+        let hash = crypto::hex(&crypto::token_hash(token.as_bytes()));
+        app.store
+            .put_password_reset(&hash, user_id, now, RESET_TTL_SECS)?;
+        let link = format!("{}/reset/{}", app.cfg.base_url(), token);
+        let body = format!(
+            "Reset your AuthMonkey password:\n\n{link}\n\nThe link is valid for {} minutes and can be used once. Setting a new password signs out all existing sessions and apps. If you did not ask for this, ignore this email.\n",
+            RESET_TTL_SECS / 60
+        );
+        if smtp_cfg.dev_echo.unwrap_or(false) {
+            tracing::warn!(to = %user.email, "smtp.dev_echo is set: password reset link written to the audit log instead of emailed");
+            app.store
+                .audit("password_reset_sent", &user.email, "", &link)?;
+        } else {
+            let to = user.email.clone();
+            let sent = tokio::task::spawn_blocking(move || {
+                smtp::send(&smtp_cfg, &to, "Reset your AuthMonkey password", body)
+            })
+            .await
+            .map_err(AppError::from)?;
+            match sent {
+                Ok(()) => {
+                    let _ = app.store.audit("password_reset_sent", &user.email, "", "");
+                }
+                Err(e) => {
+                    tracing::error!(to = %user.email, error = %format!("{e:#}"), "failed to send password reset email");
+                    let _ = app
+                        .store
+                        .audit("password_reset_failed", &user.email, "", "smtp error");
+                }
+            }
+        }
+    }
+    Ok(message_page(
+        StatusCode::OK,
+        "Check your inbox",
+        format!("If {email} has an account, a one-time password reset link is on its way."),
+    ))
+}
+
+pub async fn reset_form_get(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Path(token): Path<String>,
+) -> Result<Response, AppError> {
+    if !app.cfg.password_reset_enabled() {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Reset password",
+            "Password reset is not enabled on this server.".into(),
+        ));
+    }
+    let hash = crypto::hex(&crypto::token_hash(token.as_bytes()));
+    if app
+        .store
+        .peek_password_reset(&hash, crate::now())?
+        .is_none()
+    {
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Reset password",
+            "This reset link is invalid or has expired. Request a new one.".into(),
+        ));
+    }
+    let csrf = crypto::hex(&crypto::random_token()?);
+    let jar = jar.add(auth_cookie(
+        &app.cfg,
+        crate::web::CSRF_COOKIE,
+        &csrf,
+        crate::web::LOGIN_CSRF_TTL,
+    ));
+    let body = page(
+        ResetPasswordTpl {
+            csrf: &csrf,
+            token: &token,
+            error: "",
+        },
+        StatusCode::OK,
+    )?;
+    Ok((jar, body).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct ResetPasswordForm {
+    pub password: Option<String>,
+    pub csrf: Option<String>,
+}
+
+pub async fn reset_form_post(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Path(token): Path<String>,
+    Form(f): Form<ResetPasswordForm>,
+) -> Result<Response, AppError> {
+    if !cookie_csrf_ok(&jar, f.csrf.as_deref()) {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Reset password",
+            "Missing or invalid CSRF token. Reload the page and try again.".into(),
+        ));
+    }
+    if !app.cfg.password_reset_enabled() {
+        return Ok(message_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Reset password",
+            "Password reset is not enabled on this server.".into(),
+        ));
+    }
+    let hash = crypto::hex(&crypto::token_hash(token.as_bytes()));
+    let now = crate::now();
+    let Some(user_id) = app.store.peek_password_reset(&hash, now)? else {
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Reset password",
+            "This reset link is invalid or has expired. Request a new one.".into(),
+        ));
+    };
+    let Some(user) = app.store.find_user_by_id(user_id)? else {
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Reset password",
+            "Account no longer exists.".into(),
+        ));
+    };
+    if !user.enabled {
+        return Ok(message_page(
+            StatusCode::FORBIDDEN,
+            "Reset password",
+            "This account is disabled.".into(),
+        ));
+    }
+    let password = f.password.unwrap_or_default();
+    if password.len() < 8 || password.len() > 1024 {
+        let csrf = jar
+            .get(crate::web::CSRF_COOKIE)
+            .map(|c| c.value().to_owned())
+            .unwrap_or_default();
+        return page(
+            ResetPasswordTpl {
+                csrf: &csrf,
+                token: &token,
+                error: "New password must be 8-1024 characters.",
+            },
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    let Some(new_hash) = crate::web::hash_bounded(&app, password).await else {
+        return Ok(message_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Reset password",
+            "The server is busy right now. Wait a moment and try again.".into(),
+        ));
+    };
+    if app.store.consume_password_reset(&hash, now)?.is_none() {
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Reset password",
+            "This reset link has already been used or expired.".into(),
+        ));
+    }
+    app.store.set_password(&user.username, &new_hash)?;
+    app.store.delete_password_resets_for_user(user.id)?;
+    app.store.delete_all_sessions(user.id)?;
+    app.store.revoke_all_user_tokens(user.id)?;
+    app.store
+        .clear_user_throttles(&user.username, &user.email)?;
+    app.store.audit("password_reset", &user.username, "", "")?;
+    let jar = jar.remove(crate::web::unset_cookie(&app.cfg, crate::web::CSRF_COOKIE));
+    let body = message_page(
+        StatusCode::OK,
+        "Password updated",
+        "Your password has been changed and all existing sessions and apps were signed out. You can sign in now.".into(),
+    );
+    Ok((jar, body).into_response())
 }
 
 // ---- magic links ----
@@ -482,6 +805,7 @@ pub async fn magic_get(
 pub async fn magic_post(
     State(app): State<Arc<App>>,
     jar: CookieJar,
+    headers: HeaderMap,
     Form(f): Form<MagicForm>,
 ) -> Result<Response, AppError> {
     let cookie_csrf = jar
@@ -505,6 +829,14 @@ pub async fn magic_post(
             "Sign-in links are not enabled on this server.".into(),
         ));
     }
+    let now = crate::now();
+    if !mail_ip_limit(&app, &headers, "magic-ip", now)? {
+        return Ok(message_page(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Sign in",
+            "Too many sign-in link requests from this address. Try again later.".into(),
+        ));
+    }
     let Some(smtp_cfg) = app.cfg.smtp.clone() else {
         return Ok(message_page(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -521,7 +853,6 @@ pub async fn magic_post(
         ));
     }
     let rd = safe_rd(f.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
-    let now = crate::now();
     if app.store.count_magic_links(&email, now - 3600)? >= MAGIC_PER_HOUR {
         return Ok(message_page(
             StatusCode::TOO_MANY_REQUESTS,
@@ -678,6 +1009,7 @@ pub async fn otp_page(
 pub async fn otp_request(
     State(app): State<Arc<App>>,
     jar: CookieJar,
+    headers: HeaderMap,
     Form(f): Form<OtpRequestForm>,
 ) -> Result<Response, AppError> {
     let cookie_csrf = jar
@@ -710,7 +1042,15 @@ pub async fn otp_request(
         ));
     }
     let rd = safe_rd(f.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
-    // Accept either the username or the account email; the user must exist.
+    let now = crate::now();
+    if !mail_ip_limit(&app, &headers, "otp-ip", now)? {
+        return Ok(message_page(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Sign in",
+            "Too many code requests from this address. Try again later.".into(),
+        ));
+    }
+    // Accept either the username or the account email.
     let user = if identifier.contains('@') {
         app.store
             .user_id_by_email(&identifier)?
@@ -718,71 +1058,70 @@ pub async fn otp_request(
     } else {
         app.store.find_user(&identifier).ok().flatten()
     };
-    let Some(user) = user.filter(|u| u.enabled && !u.email.is_empty()) else {
-        // Same answer regardless, so this endpoint cannot enumerate accounts.
-        return Ok(message_page(
-            StatusCode::OK,
-            "Check your inbox",
-            "If that account has an email address, a 6-digit code is on its way.".into(),
-        ));
-    };
-    let now = crate::now();
-    app.store.purge_email_otps(now)?;
-    if app.store.count_email_otps(user.id, now - 3600)? >= OTP_PER_HOUR {
+    // The same bucket (and response) applies to existing and unknown
+    // identifiers, so this endpoint cannot enumerate accounts.
+    let canonical = user
+        .as_ref()
+        .map(|u| u.username.clone())
+        .unwrap_or_else(|| identifier.clone());
+    let otp_key = format!("otp:{canonical}");
+    if let Some(wait) = app.store.throttle_check(&otp_key, now)? {
         return Ok(message_page(
             StatusCode::TOO_MANY_REQUESTS,
             "Sign in",
-            "Too many sign-in codes requested for this account. Try again later.".into(),
+            format!("Too many sign-in codes requested. Try again in {wait} seconds."),
         ));
     }
+    let _ = app
+        .store
+        .throttle_fail_limit(&otp_key, now, OTP_PER_HOUR, 900, 900);
     let token = crypto::hex(&crypto::random_token()?);
     let token_hash = crypto::hex(&crypto::token_hash(token.as_bytes()));
-    let rnd = crypto::random_token()?;
-    let code = format!(
-        "{:06}",
-        (u32::from(rnd[0]) << 24
-            | u32::from(rnd[1]) << 16
-            | u32::from(rnd[2]) << 8
-            | u32::from(rnd[3]))
-            % 1_000_000
-    );
-    let code_hash = crypto::hex(&crypto::token_hash(code.as_bytes()));
-    app.store
-        .put_email_otp(&token_hash, user.id, &code_hash, &rd, OTP_TTL_SECS)?;
-    let body = format!(
-        "Your AuthMonkey sign-in code is {code}.\n\nIt is valid for {} minutes and can be used once. If you did not ask for it, ignore this email.\n",
-        OTP_TTL_SECS / 60
-    );
-    let smtp_cfg = app.cfg.smtp.clone().expect("otp enabled implies smtp");
-    if smtp_cfg.dev_echo.unwrap_or(false) {
-        tracing::warn!(to = %user.email, "smtp.dev_echo is set: sign-in code written to the audit log instead of emailed");
-        app.store.audit(
-            "email_otp_sent",
-            &user.email,
-            "",
-            &format!("{token} {code}"),
-        )?;
-    } else {
-        let to = user.email.clone();
-        let sent = tokio::task::spawn_blocking(move || {
-            smtp::send(&smtp_cfg, &to, "Your AuthMonkey sign-in code", body)
-        })
-        .await
-        .map_err(AppError::from)?;
-        if let Err(e) = sent {
-            tracing::error!(to = %user.email, error = %format!("{e:#}"), "failed to send OTP code");
-            let _ = app
-                .store
-                .audit("email_otp_failed", &user.email, "", "smtp error");
-            return Ok(message_page(
-                StatusCode::BAD_GATEWAY,
-                "Sign in",
-                "The sign-in email could not be sent; try again later.".into(),
-            ));
-        }
-        let _ = app.store.audit("email_otp_sent", &user.email, "", "");
-    }
     let csrf = cookie_csrf.unwrap_or_default();
+    if let Some(user) = user.filter(|u| u.enabled && !u.email.is_empty()) {
+        app.store.purge_email_otps(now)?;
+        let rnd = crypto::random_token()?;
+        let code = format!(
+            "{:06}",
+            (u32::from(rnd[0]) << 24
+                | u32::from(rnd[1]) << 16
+                | u32::from(rnd[2]) << 8
+                | u32::from(rnd[3]))
+                % 1_000_000
+        );
+        let code_hash = crypto::hex(&crypto::token_hash(code.as_bytes()));
+        app.store
+            .put_email_otp(&token_hash, user.id, &code_hash, &rd, OTP_TTL_SECS)?;
+        let body = format!(
+            "Your AuthMonkey sign-in code is {code}.\n\nIt is valid for {} minutes and can be used once. If you did not ask for it, ignore this email.\n",
+            OTP_TTL_SECS / 60
+        );
+        let smtp_cfg = app.cfg.smtp.clone().expect("otp enabled implies smtp");
+        if smtp_cfg.dev_echo.unwrap_or(false) {
+            tracing::warn!(to = %user.email, "smtp.dev_echo is set: sign-in code written to the audit log instead of emailed");
+            app.store.audit(
+                "email_otp_sent",
+                &user.email,
+                "",
+                &format!("{token} {code}"),
+            )?;
+        } else {
+            let to = user.email.clone();
+            let sent = tokio::task::spawn_blocking(move || {
+                smtp::send(&smtp_cfg, &to, "Your AuthMonkey sign-in code", body)
+            })
+            .await
+            .map_err(AppError::from)?;
+            if let Err(e) = sent {
+                tracing::error!(to = %user.email, error = %format!("{e:#}"), "failed to send OTP code");
+                let _ = app
+                    .store
+                    .audit("email_otp_failed", &user.email, "", "smtp error");
+            } else {
+                let _ = app.store.audit("email_otp_sent", &user.email, "", "");
+            }
+        }
+    }
     page(
         OtpVerifyTpl {
             token: &token,

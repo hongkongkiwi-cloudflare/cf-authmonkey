@@ -10,6 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use ureq::Agent;
 
 use crate::config::{Config, OAuthSource};
@@ -161,13 +162,20 @@ pub fn authorize_url(
     url
 }
 
-/// `source|state|verifier|rd`, base64url'd into one cookie-safe value.
-pub fn encode_state_cookie(id: &str, state: &str, verifier: &str, rd: &str) -> String {
-    URL_SAFE_NO_PAD.encode(format!("{id}|{state}|{verifier}|{rd}").as_bytes())
+/// `source|state|verifier|rd`, base64url'd and HMAC-signed into one cookie-safe value.
+pub fn encode_state_cookie(key: &[u8], id: &str, state: &str, verifier: &str, rd: &str) -> String {
+    let payload = URL_SAFE_NO_PAD.encode(format!("{id}|{state}|{verifier}|{rd}").as_bytes());
+    let sig = crypto::hex(&crypto::hmac_sha256(key, payload.as_bytes()));
+    format!("{payload}.{sig}")
 }
 
-pub fn decode_state_cookie(value: &str) -> Option<(String, String, String, String)> {
-    let raw = URL_SAFE_NO_PAD.decode(value.as_bytes()).ok()?;
+pub fn decode_state_cookie(key: &[u8], value: &str) -> Option<(String, String, String, String)> {
+    let (payload, sig) = value.split_once('.')?;
+    let expected = crypto::hex(&crypto::hmac_sha256(key, payload.as_bytes()));
+    if !bool::from(sig.as_bytes().ct_eq(expected.as_bytes())) {
+        return None;
+    }
+    let raw = URL_SAFE_NO_PAD.decode(payload.as_bytes()).ok()?;
     let s = String::from_utf8(raw).ok()?;
     let mut it = s.splitn(4, '|');
     let id = it.next()?.to_string();
@@ -222,7 +230,7 @@ pub fn exchange_and_identify(
     let access_token = token_json
         .get("access_token")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("token response has no access_token: {token_json}"))?
+        .ok_or_else(|| anyhow!("token response has no access_token"))?
         .to_string();
     identify(agent, e, &access_token, &src.kind)
 }

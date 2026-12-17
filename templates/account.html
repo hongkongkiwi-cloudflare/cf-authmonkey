@@ -82,5 +82,5 @@
   <input id="next" type="password" name="new" autocomplete="new-password" minlength="8" required>
   <button type="submit">Update password</button>
 </form>
-<p class="muted small"><a href="/logout">Sign out</a> · <a href="/account/totp">Two-factor authentication</a> · <a href="/account/passkeys">Passkeys</a></p>
+<p class="muted small"><a href="/logout">Sign out</a> · <a href="/account/totp">Two-factor authentication</a> · <a href="/account/passkeys">Passkeys</a>{% if is_admin %} · <a href="/admin">Admin console</a>{% endif %}</p>
 {% endblock %}

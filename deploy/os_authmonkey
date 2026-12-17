@@ -21,7 +21,7 @@ load_rc_config $name
 pidfile=/var/run/os_authmonkey.pid
 command=/usr/sbin/daemon
 procname=/usr/local/bin/authmonkey
-command_args="-S -T os_authmonkey -p ${pidfile} /usr/bin/env HOME=${authmonkey_chdir} ${procname} serve --config ${authmonkey_config}"
+command_args="-S -T os_authmonkey -u ${authmonkey_user} -p ${pidfile} /usr/bin/env HOME=${authmonkey_chdir} ${procname} serve --config ${authmonkey_config}"
 
 start_precmd=authmonkey_precmd
 

@@ -165,7 +165,18 @@ pub fn open(path: &Path) -> Result<Connection> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let mut paths = vec![path.to_path_buf()];
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        paths.push(Path::new(&wal).to_path_buf());
+        let mut shm = path.as_os_str().to_owned();
+        shm.push("-shm");
+        paths.push(Path::new(&shm).to_path_buf());
+        for p in paths {
+            if p.exists() {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
     Ok(conn)
 }
@@ -215,6 +226,18 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", 7i64)
             .context("bump user_version")?;
     }
+    if version < 8 {
+        conn.execute_batch(SCHEMA_V8)
+            .context("apply schema v8 (totp replay)")?;
+        conn.pragma_update(None, "user_version", 8i64)
+            .context("bump user_version")?;
+    }
+    if version < 9 {
+        conn.execute_batch(SCHEMA_V9)
+            .context("apply schema v9 (recovery codes, password resets)")?;
+        conn.pragma_update(None, "user_version", 9i64)
+            .context("bump user_version")?;
+    }
     Ok(())
 }
 
@@ -240,4 +263,26 @@ CREATE TABLE IF NOT EXISTS email_otps (
 
 const SCHEMA_V7: &str = "
 ALTER TABLE authorization_codes ADD COLUMN nonce TEXT NOT NULL DEFAULT '';
+";
+
+const SCHEMA_V8: &str = "
+ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0;
+";
+
+const SCHEMA_V9: &str = "
+CREATE TABLE IF NOT EXISTS recovery_codes (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_user ON recovery_codes (user_id);
+CREATE TABLE IF NOT EXISTS password_resets (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pwreset_expiry ON password_resets (expires_at);
 ";

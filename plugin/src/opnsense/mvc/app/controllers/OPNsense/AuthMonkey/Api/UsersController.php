@@ -104,12 +104,47 @@ class UsersController extends \OPNsense\Base\ApiControllerBase
         return ["result" => "failed", "output" => $out];
     }
 
+    public function unlockAction()
+    {
+        return $this->userCommandAction("authmonkey userunlock", "unlocked");
+    }
+
+    public function mfaResetAction()
+    {
+        return $this->userCommandAction("authmonkey usermfareset", "reset MFA");
+    }
+
+    public function revokeSessionsAction()
+    {
+        return $this->userCommandAction("authmonkey usersessionsrevoke", "revoked sessions");
+    }
+
+    private function userCommandAction(string $action, string $expect)
+    {
+        if (!$this->request->isPost()) {
+            return ["result" => "failed"];
+        }
+        $username = trim((string)$this->request->getPost("username", "string", ""));
+        if ($username === "") {
+            return ["result" => "failed"];
+        }
+        $backend = new Backend();
+        $out = trim((string)$backend->configdRun($action, [$username]));
+        if (str_contains($out, $expect)) {
+            return ["result" => "saved"];
+        }
+        return ["result" => "failed", "output" => $out];
+    }
+
     /**
      * Secrets travel to configd through a 0600 temp file, never argv.
      */
     private function writeSecret(string $secret): string
     {
         $path = tempnam(sys_get_temp_dir(), "ampw");
+        if ($path === false) {
+            throw new \RuntimeException("could not create temporary secret file");
+        }
         chmod($path, 0600);
         file_put_contents($path, $secret . "\n");
         return $path;

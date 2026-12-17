@@ -17,7 +17,7 @@ body {
 }
 
 main {
-  width: min(760px, 94vw);
+  width: min(1000px, 96vw);
   margin: 24px 0;
   background: #1a2027;
   border: 1px solid #2a323c;
@@ -78,6 +78,14 @@ button.secondary:hover {
   background: #394452;
 }
 
+button.danger {
+  background: #b91c1c;
+}
+
+button.danger:hover {
+  background: #dc2626;
+}
+
 button.small,
 .inline button {
   width: auto;
@@ -88,6 +96,18 @@ button.small,
 
 .inline {
   display: inline;
+}
+
+.inline input[type="password"],
+.inline input[type="text"] {
+  width: 8rem;
+  padding: 4px 6px;
+  font-size: 0.85rem;
+  margin: 2px 0;
+}
+
+.table-wrap {
+  overflow-x: auto;
 }
 
 .table,
@@ -112,12 +132,47 @@ th {
   font-weight: 600;
 }
 
+td.actions form {
+  display: block;
+  margin: 4px 0;
+}
+
+td.actions form input {
+  width: auto;
+}
+
+.grid-form {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 12px;
+  align-items: center;
+  max-width: 640px;
+}
+
+.grid-form label {
+  margin: 0;
+}
+
+.grid-form button {
+  grid-column: 1 / -1;
+  width: auto;
+  justify-self: start;
+}
+
+.ok {
+  color: #4ade80;
+}
+
 .error {
   color: #f87171;
 }
 
 .notice {
   color: #fbbf24;
+  border: 1px solid #5b4a1a;
+  border-radius: 6px;
+  padding: 10px 14px;
+  margin: 12px 0;
 }
 
 .muted {
@@ -161,4 +216,15 @@ code.secret {
   border-radius: 4px;
   background: #101418;
   word-break: break-all;
+}
+
+.recovery-codes {
+  columns: 2;
+  list-style: none;
+  padding: 0;
+  margin: 8px 0;
+}
+
+.recovery-codes li {
+  padding: 2px 0;
 }

@@ -23,8 +23,12 @@ case "$1" in
     start)
         reload_template
         [ -x "$BIN" ] || { echo "authmonkey binary missing: $BIN"; exit 1; }
-        "$RC" start >/dev/null 2>&1 || "$RC" forcestart >/dev/null 2>&1
-        echo "started"
+        if "$RC" start >/dev/null 2>&1 || "$RC" forcestart >/dev/null 2>&1; then
+            echo "started"
+        else
+            echo "failed to start authmonkey (check config and /var/log)"
+            exit 1
+        fi
         ;;
     stop)
         "$RC" stop >/dev/null 2>&1 || true
@@ -32,8 +36,12 @@ case "$1" in
         ;;
     restart)
         "$RC" stop >/dev/null 2>&1 || true
-        "$0" start >/dev/null 2>&1
-        echo "restarted"
+        if "$0" start >/dev/null 2>&1; then
+            echo "restarted"
+        else
+            echo "failed to restart authmonkey"
+            exit 1
+        fi
         ;;
     status)
         if is_running; then
@@ -45,11 +53,20 @@ case "$1" in
     reconfigure)
         reload_template
         if is_running; then
-            "$RC" restart >/dev/null 2>&1 || "$0" restart >/dev/null 2>&1
+            if "$RC" restart >/dev/null 2>&1 || "$0" restart >/dev/null 2>&1; then
+                echo "reconfigured"
+            else
+                echo "failed to reconfigure authmonkey"
+                exit 1
+            fi
         else
-            "$0" start >/dev/null 2>&1
+            if "$0" start >/dev/null 2>&1; then
+                echo "reconfigured"
+            else
+                echo "failed to start authmonkey"
+                exit 1
+            fi
         fi
-        echo "reconfigured"
         ;;
     userlist)
         "$BIN" user list --json --config "$CONFIG" 2>/dev/null
@@ -77,7 +94,10 @@ case "$1" in
         if [ -n "$DISPLAY" ] && [ "$DISPLAY" != "-" ]; then
             set -- "$@" --display "$DISPLAY"
         fi
-        "$BIN" "$@" && rm -f "$PWFILE"
+        "$BIN" "$@"
+        RC=$?
+        rm -f "$PWFILE"
+        exit $RC
         ;;
     userdel)
         [ $# -ge 2 ] || { echo "usage: authmonkey_ctl.sh userdel <user>"; exit 1; }
@@ -85,11 +105,26 @@ case "$1" in
         ;;
     userpasswd)
         [ $# -ge 3 ] || { echo "usage: authmonkey_ctl.sh userpasswd <user> <password-file>"; exit 1; }
-        "$BIN" user passwd "$2" --password-file "$3" --config "$CONFIG" && rm -f "$3"
+        "$BIN" user passwd "$2" --password-file "$3" --config "$CONFIG"
+        RC=$?
+        rm -f "$3"
+        exit $RC
         ;;
     userenable)
         [ $# -ge 3 ] || { echo "usage: authmonkey_ctl.sh userenable <user> on|off"; exit 1; }
         "$BIN" user enable "$2" "$3" --config "$CONFIG"
+        ;;
+    userunlock)
+        [ $# -ge 2 ] || { echo "usage: authmonkey_ctl.sh userunlock <user>"; exit 1; }
+        "$BIN" user unlock "$2" --config "$CONFIG"
+        ;;
+    usermfareset)
+        [ $# -ge 2 ] || { echo "usage: authmonkey_ctl.sh usermfareset <user>"; exit 1; }
+        "$BIN" user mfa-reset "$2" --config "$CONFIG"
+        ;;
+    usersessionsrevoke)
+        [ $# -ge 2 ] || { echo "usage: authmonkey_ctl.sh usersessionsrevoke <user>"; exit 1; }
+        "$BIN" user sessions-revoke "$2" --config "$CONFIG"
         ;;
     backup)
         # One consistent snapshot per invocation; the CLI refuses to
@@ -106,13 +141,13 @@ case "$1" in
         NETFLOW_KEEP_DAYS="${AUTHMONKEY_NETFLOW_KEEP_DAYS:-14}"
         TMP_KEEP_DAYS="${AUTHMONKEY_TMP_KEEP_DAYS:-7}"
         find /var/netflow -name '*.bck' -mtime "+$NETFLOW_KEEP_DAYS" -delete 2>/dev/null
-        find /tmp -maxdepth 1 -type f \( -name '*.log' -o -name 'am-*' \) -mtime "+$TMP_KEEP_DAYS" -delete 2>/dev/null
+        find /tmp -type f \( -name '*.log' -o -name 'am-*' \) -mtime "+$TMP_KEEP_DAYS" -delete 2>/dev/null
         # AuthMonkey's own snapshots: keep the newest 7.
         ls -1t /var/db/authmonkey/backup-2*.db 2>/dev/null | tail -n +8 | while IFS= read -r f; do
             rm -f "$f"
         done
-        # -maxdepth 2 also covers per-module log dirs such as /var/log/filter.
-        for f in $(find /var/log /tmp -maxdepth 2 -type f -size +1024M 2>/dev/null); do
+        # Covers per-module log dirs such as /var/log/filter.
+        for f in $(find /var/log /tmp -type f -size +1024M 2>/dev/null); do
             : > "$f" 2>/dev/null && echo "truncated $f"
         done
         FREE=$(df -k / | tail -1 | awk '{print int($4 * 100 / ($3 + $4))}')
@@ -123,7 +158,7 @@ case "$1" in
         df -h / | tail -1
         ;;
     *)
-        echo "usage: authmonkey_ctl.sh {start|stop|restart|status|reconfigure|userlist|useradd|userdel|userpasswd|userenable|backup|diskguard}"
+        echo "usage: authmonkey_ctl.sh {start|stop|restart|status|reconfigure|userlist|useradd|userdel|userpasswd|userenable|userunlock|usermfareset|usersessionsrevoke|backup|diskguard}"
         exit 2
         ;;
 esac

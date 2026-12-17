@@ -14,6 +14,10 @@ pub fn run(argv: &[String]) -> Result<i32> {
         Some("backup") => cmd_backup(&argv[1..]),
         Some("check") => cmd_check(&argv[1..]),
         Some("user") => cmd_user(&argv[1..]),
+        Some("--version") | Some("-V") => {
+            println!("authmonkey {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
         Some("--help") | Some("-h") | Some("help") | None => {
             print_usage();
             Ok(0)
@@ -36,8 +40,12 @@ usage:
   authmonkey user add <USERNAME> [--group NAME]... [--display NAME] [--email ADDR] [--password-file PATH] [--config PATH]
   authmonkey user passwd <USERNAME> [--password-file PATH] [--config PATH]
   authmonkey user enable <USERNAME> on|off [--config PATH]
+  authmonkey user unlock <USERNAME> [--config PATH]
+  authmonkey user mfa-reset <USERNAME> [--config PATH]
+  authmonkey user sessions-revoke <USERNAME> [--config PATH]
   authmonkey user rm <USERNAME> --yes [--config PATH]
   authmonkey user list [--json] [--config PATH]
+  authmonkey --version
 
 Passwords are read from stdin, one line. `backup` writes a consistent snapshot of the SQLite store (safe while the service runs). The default config file is
 ./authmonkey.toml; settings can also come from AUTHMONKEY_* environment
@@ -171,7 +179,41 @@ fn cmd_check(args: &[String]) -> Result<i32> {
     let cfg = config_from(args)?;
     let store = Store::open(&cfg.database)?;
     store.ping()?;
-    println!("config ok; database ok ({})", cfg.database.display());
+    let mut warnings = 0;
+    for s in &cfg.sources {
+        if std::env::var_os(&s.client_secret_env).is_none() {
+            eprintln!(
+                "warning: source {} is missing env {}",
+                s.id, s.client_secret_env
+            );
+            warnings += 1;
+        }
+    }
+    for c in &cfg.clients {
+        if let Some(env) = &c.secret_env
+            && std::env::var_os(env).is_none()
+        {
+            eprintln!("warning: client {} is missing env {env}", c.id);
+            warnings += 1;
+        }
+    }
+    if let Some(smtp) = &cfg.smtp
+        && smtp.username.is_some()
+        && let Some(env) = &smtp.password_env
+        && std::env::var_os(env).is_none()
+    {
+        eprintln!("warning: smtp.password_env is missing env {env}");
+        warnings += 1;
+    }
+    println!(
+        "config ok; database ok ({}){}",
+        cfg.database.display(),
+        if warnings > 0 {
+            format!("; {warnings} environment warning(s)")
+        } else {
+            String::new()
+        }
+    );
     Ok(0)
 }
 
@@ -181,12 +223,79 @@ fn cmd_user(args: &[String]) -> Result<i32> {
         Some("passwd") => user_passwd(&args[1..]),
         Some("rm") => user_rm(&args[1..]),
         Some("enable") => user_enable(&args[1..]),
+        Some("unlock") => user_unlock(&args[1..]),
+        Some("mfa-reset") => user_mfa_reset(&args[1..]),
+        Some("sessions-revoke") => user_sessions_revoke(&args[1..]),
         Some("list") => user_list(&args[1..]),
         _ => {
             print_usage();
             Ok(2)
         }
     }
+}
+
+fn single_user_arg(args: &[String], usage: &str) -> Result<String> {
+    let Some(raw) = positionals(args, &["--config"]).into_iter().next() else {
+        bail!("{usage}");
+    };
+    normalize_username(&raw)
+}
+
+fn user_unlock(args: &[String]) -> Result<i32> {
+    let username = single_user_arg(
+        args,
+        "usage: authmonkey user unlock <USERNAME> [--config PATH]",
+    )?;
+    let cfg = config_from(args)?;
+    let store = Store::open(&cfg.database)?;
+    let Some(user) = store.find_user(&username)? else {
+        bail!("no such user: {username}");
+    };
+    store.clear_user_throttles(&user.username, &user.email)?;
+    println!("unlocked {username}");
+    Ok(0)
+}
+
+fn user_mfa_reset(args: &[String]) -> Result<i32> {
+    let username = single_user_arg(
+        args,
+        "usage: authmonkey user mfa-reset <USERNAME> [--config PATH]",
+    )?;
+    let cfg = config_from(args)?;
+    let store = Store::open(&cfg.database)?;
+    let Some(user) = store.find_user(&username)? else {
+        bail!("no such user: {username}");
+    };
+    store.set_totp_enabled(&user.username, false)?;
+    let passkeys = store.delete_all_webauthn_credentials(user.id)?;
+    store.delete_all_sessions(user.id)?;
+    store.revoke_all_user_tokens(user.id)?;
+    store.clear_user_throttles(&user.username, &user.email)?;
+    store.audit(
+        "cli_mfa_reset",
+        &user.username,
+        "",
+        &format!("passkeys={passkeys}"),
+    )?;
+    println!("reset MFA for {username} (removed {passkeys} passkey(s))");
+    Ok(0)
+}
+
+fn user_sessions_revoke(args: &[String]) -> Result<i32> {
+    let username = single_user_arg(
+        args,
+        "usage: authmonkey user sessions-revoke <USERNAME> [--config PATH]",
+    )?;
+    let cfg = config_from(args)?;
+    let store = Store::open(&cfg.database)?;
+    let Some(user) = store.find_user(&username)? else {
+        bail!("no such user: {username}");
+    };
+    store.delete_all_sessions(user.id)?;
+    store.revoke_all_user_tokens(user.id)?;
+    store.audit("cli_sessions_revoked", &user.username, "", "")?;
+    println!("revoked sessions and tokens for {username}");
+    Ok(0)
 }
 
 fn user_enable(args: &[String]) -> Result<i32> {
@@ -245,6 +354,7 @@ fn user_add(args: &[String]) -> Result<i32> {
     ) {
         Ok(_) => {}
         Err(StoreError::UsernameTaken) => bail!("user {username} already exists"),
+        Err(StoreError::EmailTaken) => bail!("that email address is already in use"),
         Err(e) => return Err(e.into()),
     }
     for group in groups {
@@ -269,7 +379,13 @@ fn user_passwd(args: &[String]) -> Result<i32> {
     if !store.set_password(&username, &hash)? {
         bail!("no such user: {username}");
     }
-    println!("password updated for {username}");
+    if let Some(user) = store.find_user(&username)? {
+        store.delete_all_sessions(user.id)?;
+        store.revoke_all_user_tokens(user.id)?;
+        store.clear_user_throttles(&user.username, &user.email)?;
+    }
+    store.audit("cli_password_changed", &username, "", "")?;
+    println!("password updated for {username} (sessions and tokens revoked)");
     Ok(0)
 }
 
@@ -299,9 +415,10 @@ fn user_list(args: &[String]) -> Result<i32> {
     } else {
         for r in rows {
             println!(
-                "{}\tenabled={} groups=[{}] {} <{}>",
+                "{}\tenabled={} totp={} groups=[{}] {} <{}>",
                 r.username,
                 r.enabled,
+                r.totp_enabled,
                 r.groups.join(","),
                 r.display_name,
                 r.email

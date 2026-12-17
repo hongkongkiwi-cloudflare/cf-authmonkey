@@ -21,6 +21,9 @@ pub struct Config {
     pub cookie_domain: Option<String>,
     /// Absolute session lifetime in seconds.
     pub session_ttl_secs: u64,
+    /// Idle session lifetime in seconds (0 disables idle expiry).
+    #[serde(default = "default_session_idle")]
+    pub session_idle_secs: u64,
     /// Send cookies with Secure; defaults to true when public_url is https.
     pub secure_cookies: Option<bool>,
     /// External login providers (Authentik-style "sources"): Google, GitHub
@@ -49,6 +52,10 @@ pub struct Config {
     pub passkeys: Option<bool>,
     /// Offer "email me a 6-digit code" sign-in (needs a working smtp relay).
     pub email_otp: Option<bool>,
+    /// Offer "forgot password" e-mail reset links (needs a working smtp relay).
+    pub password_reset: Option<bool>,
+    /// Require a second factor (TOTP or passkey) for forward-auth access.
+    pub require_mfa: Option<bool>,
 }
 
 fn is_slug(s: &str) -> bool {
@@ -60,6 +67,10 @@ fn is_slug(s: &str) -> bool {
 
 fn default_audit_retention() -> u64 {
     90
+}
+
+fn default_session_idle() -> u64 {
+    2 * 3600
 }
 
 /// A statically registered OAuth/OIDC client: one of our MCP servers, a CLI
@@ -123,6 +134,9 @@ pub struct OAuthSource {
 pub struct Policy {
     pub host: String,
     pub groups: Vec<String>,
+    /// Require TOTP/passkey MFA for this host (defaults to global `require_mfa`).
+    #[serde(default)]
+    pub require_mfa: Option<bool>,
 }
 
 impl Default for Config {
@@ -133,6 +147,7 @@ impl Default for Config {
             public_url: "http://127.0.0.1:7272".into(),
             cookie_domain: None,
             session_ttl_secs: 12 * 3600,
+            session_idle_secs: default_session_idle(),
             secure_cookies: None,
             sources: Vec::new(),
             policies: Vec::new(),
@@ -143,6 +158,8 @@ impl Default for Config {
             dynamic_registration: None,
             passkeys: None,
             email_otp: None,
+            password_reset: None,
+            require_mfa: None,
         }
     }
 }
@@ -172,6 +189,9 @@ impl Config {
         }
         if self.session_ttl_secs < 300 {
             anyhow::bail!("session_ttl_secs must be at least 300");
+        }
+        if self.session_idle_secs != 0 && self.session_idle_secs < 60 {
+            anyhow::bail!("session_idle_secs must be 0 (disabled) or at least 60");
         }
         if let Some(domain) = &self.cookie_domain {
             let d = domain.to_ascii_lowercase();
@@ -264,6 +284,20 @@ impl Config {
                 anyhow::bail!("smtp.from is required");
             }
         }
+        if self.magic_links == Some(true) && !self.magic_enabled() {
+            anyhow::bail!("magic_links requires [smtp] with mode != \"none\"");
+        }
+        if self.email_otp == Some(true) && !self.email_otp_enabled() {
+            anyhow::bail!("email_otp requires [smtp] with mode != \"none\"");
+        }
+        if self.password_reset == Some(true) && !self.password_reset_enabled() {
+            anyhow::bail!("password_reset requires [smtp] with mode != \"none\"");
+        }
+        if self.passkeys == Some(true) && !self.passkeys_enabled() {
+            anyhow::bail!(
+                "passkeys requires a DNS cookie_domain (an IP literal cannot be an RP id)"
+            );
+        }
         Ok(())
     }
 
@@ -290,15 +324,19 @@ impl Config {
     /// True when `s` is an IP literal. Never a valid cookie `Domain`
     /// attribute nor a WebAuthn RP id, but fine for `rd` validation.
     pub fn passkeys_enabled(&self) -> bool {
-        self.passkeys.unwrap_or(false)
-            && self
-                .cookie_domain
-                .as_deref()
-                .is_some_and(|d| !is_ip_literal(d))
+        self.passkeys.unwrap_or(false) && self.cookie_domain().is_some_and(|d| !is_ip_literal(d))
     }
 
     pub fn email_otp_enabled(&self) -> bool {
         self.email_otp.unwrap_or(false)
+            && self
+                .smtp
+                .as_ref()
+                .is_some_and(|s| s.mode.as_deref() != Some("none"))
+    }
+
+    pub fn password_reset_enabled(&self) -> bool {
+        self.password_reset.unwrap_or(false)
             && self
                 .smtp
                 .as_ref()
@@ -339,6 +377,14 @@ impl Config {
     pub fn session_ttl(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.session_ttl_secs)
     }
+
+    pub fn session_idle_secs(&self) -> i64 {
+        self.session_idle_secs as i64
+    }
+
+    pub fn mfa_required(&self) -> bool {
+        self.require_mfa.unwrap_or(false)
+    }
 }
 
 /// True when `s` is an IPv4/IPv6 literal. Browsers reject such a cookie
@@ -358,6 +404,17 @@ pub fn valid_group_name(s: &str) -> bool {
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Usernames are stored lowercase so login lookups are unambiguous.
+pub fn valid_username(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
 }
 
 /// True for an http:// URL whose host is exactly localhost/127.0.0.1/[::1].

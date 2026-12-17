@@ -37,15 +37,20 @@ the full source-build and manual-deploy notes.
 ## What the GUI provides
 
 - **Settings**: enable service, listen address, public URL, cookie domain,
-  session TTL, secure cookies, and an "Extra config (TOML)" textarea that is
-  appended verbatim to the generated config — that is where `[[sources]]`
-  (Google/GitHub/OIDC login) and `[[policies]]` (per-app group rules) go.
+  session TTL + idle timeout, secure cookies, global MFA requirement, and an
+  "Extra config (TOML)" textarea that is appended verbatim to the generated
+  config — that is where `[[sources]]` (Google/GitHub/OIDC login),
+  `[[policies]]` (per-app group/MFA rules), `[[clients]]`, `[smtp]`,
+  magic links, email OTP, password reset, and passkeys go.
 - **Service**: start/stop/restart/status via configd.
-- **Users**: list, add (with groups), delete, password reset, enable/disable.
-  Passwords travel to configd through 0600 temp files, never argv or logs.
+- **Users**: list, add (with groups and display name), delete, password reset,
+  enable/disable, unlock, reset MFA (TOTP/recovery codes/passkeys), and revoke
+  sessions/app tokens. Passwords travel to configd through 0600 temp files,
+  never argv or logs.
 
 Client secrets for OAuth sources are read from the environment; put them in
-`/etc/rc.conf.d/authmonkey_secrets` (0600) on the box.
+`/etc/rc.conf.d/authmonkey_secrets` (0600) on the box (the rc script sources
+and exports it before starting the service).
 
 ## Deploy over SSH
 

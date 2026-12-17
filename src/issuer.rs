@@ -76,6 +76,7 @@ pub async fn metadata(State(app): State<Arc<App>>) -> Response {
         "introspection_endpoint": format!("{base}/introspect"),
         "jwks_uri": format!("{base}/.well-known/jwks.json"),
         "revocation_endpoint": format!("{base}/revoke"),
+        "end_session_endpoint": format!("{base}/logout"),
         "scopes_supported": SUPPORTED_SCOPES,
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
@@ -132,9 +133,8 @@ pub fn jwt_seed(app: &App) -> anyhow::Result<String> {
     if let Some(hex_seed) = app.store.kv_get(JWT_SEED_KV)? {
         return Ok(hex_seed);
     }
-    let seed = crypto::hex(&crypto::random_token()?);
-    app.store.kv_set(JWT_SEED_KV, &seed)?;
-    Ok(seed)
+    let candidate = crypto::hex(&crypto::random_token()?);
+    Ok(app.store.kv_get_or_init(JWT_SEED_KV, &candidate)?)
 }
 
 fn hash_token(value: &str) -> String {
@@ -186,7 +186,8 @@ fn client_credentials(
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        && let Some(b64) = auth.strip_prefix("Basic ")
+        && let Some((scheme, b64)) = auth.split_once(' ')
+        && scheme.eq_ignore_ascii_case("basic")
         && let Ok(raw) = STANDARD.decode(b64.trim())
         && let Ok(s) = String::from_utf8(raw)
         && let Some((id, secret)) = s.split_once(':')
@@ -194,6 +195,17 @@ fn client_credentials(
         return (Some(id.to_string()), Some(secret.to_string()));
     }
     (form_id.map(str::to_owned), form_secret.map(str::to_owned))
+}
+
+fn request_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("direct")
+        .to_owned()
 }
 
 /// Authenticate a client. Returns the client or an HTTP status.
@@ -209,24 +221,47 @@ fn authenticate_client(
     let Some(id) = client_credentials(headers, form_id, form_secret).0 else {
         return Err(unauthorized_client("client authentication required"));
     };
-    let client = app
+    let now = crate::now();
+    let key = format!("client:{}:{}", id.to_ascii_lowercase(), request_ip(headers));
+    if let Some(wait) = app
+        .store
+        .throttle_check(&key, now)
+        .map_err(|e| AppError::from(e).into_response())?
+    {
+        return Err(token_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "invalid_client",
+            &format!("too many failed attempts; retry in {wait} seconds"),
+        ));
+    }
+    let client = match app
         .store
         .find_client(&id)
-        .map_err(|e| AppError::from(e).into_response())
-        .and_then(|c| c.ok_or_else(|| unauthorized_client("unknown client")))?;
+        .map_err(|e| AppError::from(e).into_response())?
+    {
+        Some(c) => c,
+        None => {
+            let _ = app.store.throttle_fail_limit(&key, now, 10, 15, 900);
+            return Err(unauthorized_client("unknown client"));
+        }
+    };
     if client.secret_hash.is_empty() {
         if form_secret.is_some_and(|s| !s.is_empty()) || require_secret {
+            let _ = app.store.throttle_fail_limit(&key, now, 10, 15, 900);
             return Err(unauthorized_client("client has no secret configured"));
         }
         return Ok(client);
     }
     let (_, secret) = client_credentials(headers, form_id, form_secret);
     let Some(secret) = secret else {
+        let _ = app.store.throttle_fail_limit(&key, now, 10, 15, 900);
         return Err(unauthorized_client("client secret required"));
     };
     if !ct_eq_str(&hash_token(&secret), &client.secret_hash) {
+        let _ = app.store.throttle_fail_limit(&key, now, 10, 15, 900);
         return Err(unauthorized_client("bad client secret"));
     }
+    let _ = app.store.throttle_clear(&key);
     Ok(client)
 }
 
@@ -239,6 +274,10 @@ fn unauthorized_client(msg: &str) -> Response {
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
     );
     resp.headers_mut().insert(
         header::WWW_AUTHENTICATE,
@@ -285,16 +324,29 @@ fn issue_tokens(
     // Access tokens are Ed25519-signed JWTs; the DB row (by SHA-256) revokes them.
     let seed = jwt_seed(app)?;
     let user = match user_id {
-        Some(id) => app.store.find_user_by_id(id)?,
+        Some(id) => {
+            let user = app
+                .store
+                .find_user_by_id(id)?
+                .filter(|u| u.enabled)
+                .ok_or_else(|| anyhow::anyhow!("account is disabled or missing"))?;
+            Some(user)
+        }
         None => None,
     };
     let sub = user
         .as_ref()
         .map(|u| u.username.clone())
         .unwrap_or_else(|| client_id.to_string());
+    let aud = if resource.is_empty() {
+        client_id.to_string()
+    } else {
+        resource.to_string()
+    };
     let mut claims = json!({
         "iss": app.cfg.base_url(),
         "sub": sub,
+        "aud": aud,
         "client_id": client_id,
         "scope": scope,
         "jti": crypto::hex(&crypto::random_token()?),
@@ -386,6 +438,21 @@ struct AuthorizeRequest {
     nonce: String,
 }
 
+fn append_query(uri: &str, query: &str) -> String {
+    format!("{uri}{}{query}", if uri.contains('?') { "&" } else { "?" })
+}
+
+fn authorize_error_redirect(redirect_uri: &str, state: Option<&str>, error: &str) -> Response {
+    let mut query = format!("error={}", percent_encode(error));
+    if let Some(state) = state
+        .filter(|s| !s.is_empty() && s.len() <= 512 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+    {
+        query.push_str("&state=");
+        query.push_str(&percent_encode(state));
+    }
+    Redirect::to(append_query(redirect_uri, &query).as_str()).into_response()
+}
+
 fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Response> {
     let Some(client_id) = q.client_id.as_deref().filter(|s| !s.is_empty()) else {
         return Err(message_page(
@@ -420,32 +487,32 @@ fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Re
         ));
     }
     if q.response_type.as_deref() != Some("code") {
-        return Err(message_page(
-            StatusCode::BAD_REQUEST,
-            "Authorize",
-            "Only response_type=code is supported.".into(),
+        return Err(authorize_error_redirect(
+            &redirect_uri,
+            q.state.as_deref(),
+            "unsupported_response_type",
         ));
     }
     let Some(scope) = valid_scope(q.scope.as_deref().unwrap_or("")) else {
-        return Err(message_page(
-            StatusCode::BAD_REQUEST,
-            "Authorize",
-            "Unsupported scope.".into(),
+        return Err(authorize_error_redirect(
+            &redirect_uri,
+            q.state.as_deref(),
+            "invalid_scope",
         ));
     };
     let allowed = scope.iter().all(|s| client.scopes.contains(s));
     if !allowed {
-        return Err(message_page(
-            StatusCode::BAD_REQUEST,
-            "Authorize",
-            "Scope exceeds what this application may request.".into(),
+        return Err(authorize_error_redirect(
+            &redirect_uri,
+            q.state.as_deref(),
+            "invalid_scope",
         ));
     }
     let Some(challenge) = q.code_challenge.as_deref().map(str::to_owned) else {
-        return Err(message_page(
-            StatusCode::BAD_REQUEST,
-            "Authorize",
-            "PKCE code_challenge is required.".into(),
+        return Err(authorize_error_redirect(
+            &redirect_uri,
+            q.state.as_deref(),
+            "invalid_request",
         ));
     };
     if q.code_challenge_method.as_deref() != Some("S256")
@@ -454,10 +521,10 @@ fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Re
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return Err(message_page(
-            StatusCode::BAD_REQUEST,
-            "Authorize",
-            "code_challenge_method must be S256.".into(),
+        return Err(authorize_error_redirect(
+            &redirect_uri,
+            q.state.as_deref(),
+            "invalid_request",
         ));
     }
     Ok(AuthorizeRequest {
@@ -478,7 +545,7 @@ fn redirect_with_code(
     error: Option<&str>,
 ) -> Result<Response, AppError> {
     let mut url = if let Some(err) = error {
-        format!("{}?error={}", req.redirect_uri, percent_encode(err))
+        append_query(&req.redirect_uri, &format!("error={}", percent_encode(err)))
     } else {
         let code = crypto::hex(&crypto::random_token()?);
         app.store.create_code(
@@ -492,7 +559,10 @@ fn redirect_with_code(
             &req.nonce,
             crate::now(),
         )?;
-        format!("{}?code={}", req.redirect_uri, percent_encode(&code))
+        append_query(
+            &req.redirect_uri,
+            &format!("code={}", percent_encode(&code)),
+        )
     };
     if !req.state.is_empty() {
         url.push_str("&state=");
@@ -683,12 +753,33 @@ pub async fn token(
                     "PKCE code_verifier is required",
                 ));
             };
+            if !(43..=128).contains(&verifier.len())
+                || !verifier
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+            {
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "PKCE code_verifier is malformed",
+                ));
+            }
             if !ct_eq_str(&pkce_challenge(verifier), &grant.code_challenge) {
                 return Ok(token_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",
                     "PKCE verification failed",
                 ));
+            }
+            match app.store.find_user_by_id(grant.user_id)? {
+                Some(u) if u.enabled => {}
+                _ => {
+                    return Ok(token_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "account is disabled or missing",
+                    ));
+                }
             }
             let body = issue_tokens(
                 &app,
@@ -710,16 +801,63 @@ pub async fn token(
                     "refresh_token is required",
                 ));
             };
+            // Validate an optional scope narrowing before consuming the token,
+            // so a bad scope request cannot burn a valid refresh token.
+            let narrowed_scope = if let Some((original_scope, _)) = app
+                .store
+                .refresh_token_info(&hash_token(refresh), &client.id)?
+            {
+                match f.scope.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(requested) => {
+                        let Some(narrowed) = valid_scope(requested) else {
+                            return Ok(token_error(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_scope",
+                                "unsupported scope",
+                            ));
+                        };
+                        let original: Vec<&str> = original_scope
+                            .split([' ', ','])
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if narrowed.iter().any(|s| !original.contains(&s.as_str())) {
+                            return Ok(token_error(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_scope",
+                                "refresh cannot broaden the original scope",
+                            ));
+                        }
+                        Some(narrowed.join(" "))
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             match app
                 .store
-                .use_refresh_token(&hash_token(refresh), crate::now())?
+                .use_refresh_token(&hash_token(refresh), crate::now(), &client.id)?
             {
                 RefreshOutcome::Valid(data) if data.client_id == client.id => {
+                    let enabled = app
+                        .store
+                        .find_user_by_id(data.user_id)?
+                        .map(|u| u.enabled)
+                        .unwrap_or(false);
+                    if !enabled {
+                        let _ = app.store.revoke_all_user_tokens(data.user_id);
+                        return Ok(token_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "account is disabled or missing",
+                        ));
+                    }
+                    let scope = narrowed_scope.unwrap_or_else(|| data.scope.clone());
                     let body = issue_tokens(
                         &app,
                         Some(data.user_id),
                         &client.id,
-                        &data.scope,
+                        &scope,
                         &data.resource,
                         None,
                     )?;
@@ -758,6 +896,13 @@ pub async fn token(
                     "unsupported scope",
                 ));
             };
+            if scope.iter().any(|s| !client.scopes.contains(s)) {
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_scope",
+                    "scope exceeds what this client may request",
+                ));
+            }
             let body = issue_tokens(
                 &app,
                 None,
@@ -804,18 +949,18 @@ pub async fn introspect(
         return Ok(unauthorized_client("client may not introspect"));
     }
     let Some(token) = f.token.as_deref().filter(|t| !t.is_empty()) else {
-        return Ok(Json(json!({"active": false})).into_response());
+        return Ok(json_response(json!({"active": false}), StatusCode::OK));
     };
     // JWTs must carry a valid EdDSA signature (the seed rotates → old JWTs die).
     let is_jwt = token.matches('.').count() == 2;
     if is_jwt && crypto::jwt_verify(&jwt_seed(&app)?, token).is_none() {
-        return Ok(Json(json!({"active": false})).into_response());
+        return Ok(json_response(json!({"active": false}), StatusCode::OK));
     }
     let Some(info) = app
         .store
         .find_access_token(&hash_token(token), crate::now())?
     else {
-        return Ok(Json(json!({"active": false})).into_response());
+        return Ok(json_response(json!({"active": false}), StatusCode::OK));
     };
     // Tokens die with their user.
     if let Some(user_id) = info.user_id {
@@ -825,7 +970,7 @@ pub async fn introspect(
             .map(|u| u.enabled)
             .unwrap_or(false);
         if !enabled {
-            return Ok(Json(json!({"active": false})).into_response());
+            return Ok(json_response(json!({"active": false}), StatusCode::OK));
         }
     }
     let mut body = json!({
@@ -844,7 +989,7 @@ pub async fn introspect(
     if !info.resource.is_empty() {
         body["resource"] = json!(info.resource);
     }
-    Ok(Json(body).into_response())
+    Ok(json_response(body, StatusCode::OK))
 }
 
 // ---- /revoke (RFC 7009) ----
@@ -995,6 +1140,7 @@ pub struct RegisterForm {
 
 pub async fn register(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     Json(f): Json<RegisterForm>,
 ) -> Result<Response, AppError> {
     if !app.cfg.dcr_enabled() {
@@ -1003,6 +1149,19 @@ pub async fn register(
             "invalid_request",
             "dynamic registration is disabled",
         ));
+    }
+    let ip = request_ip(&headers);
+    let now = crate::now();
+    let dcr_key = (ip != "direct").then(|| format!("dcr:{ip}"));
+    if let Some(key) = &dcr_key {
+        if let Some(wait) = app.store.throttle_check(key, now)? {
+            return Ok(token_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "invalid_request",
+                &format!("too many registrations; retry in {wait} seconds"),
+            ));
+        }
+        let _ = app.store.throttle_fail_limit(key, now, 20, 60, 3600);
     }
     let Some(uris) = f.redirect_uris.clone().filter(|u| !u.is_empty()) else {
         return Ok(token_error(
@@ -1099,5 +1258,5 @@ pub async fn register(
     if let Some(secret) = secret {
         body["client_secret"] = json!(secret);
     }
-    Ok(json_response(body, StatusCode::OK))
+    Ok(json_response(body, StatusCode::CREATED))
 }

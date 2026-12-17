@@ -26,6 +26,11 @@ pub fn send(cfg: &SmtpConfig, to: &str, subject: &str, body: String) -> anyhow::
     let builder = builder.port(cfg.port);
     let builder = match (&cfg.username, password) {
         (Some(u), Some(p)) => builder.credentials(Credentials::new(u.to_owned(), p)),
+        (Some(_), None) => {
+            return Err(anyhow!(
+                "smtp.username is set but its password env is missing"
+            ));
+        }
         _ => builder,
     };
     builder

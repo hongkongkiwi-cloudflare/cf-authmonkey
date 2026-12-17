@@ -358,6 +358,10 @@ async fn duplicate_usernames_rejected() {
     let hash = crypto::hash_password(b"password-abc").unwrap();
     let err = store.create_user("alice", &hash, "", "").unwrap_err();
     assert!(matches!(err, StoreError::UsernameTaken));
+    let err = store
+        .create_user("alice2", &hash, "", "ALICE@example.com")
+        .unwrap_err();
+    assert!(matches!(err, StoreError::EmailTaken));
 }
 
 #[tokio::test]
@@ -534,7 +538,18 @@ async fn totp_enrollment_flow() {
         &format!("code={code}&csrf={csrf}"),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("Save these recovery codes now"),
+        "body={body}"
+    );
+    let recovery_codes: Vec<String> = body
+        .split("<li><code>")
+        .skip(1)
+        .filter_map(|s| s.split("</code>").next().map(str::to_string))
+        .collect();
+    assert_eq!(recovery_codes.len(), 8);
     assert!(store.find_user("alice").unwrap().unwrap().totp_enabled);
 
     let resp = send(&router, "GET", "/login", &[], "").await;
@@ -604,6 +619,7 @@ fn config_validation_allows_ip_domains_and_checks_policy_hosts() {
     cfg.policies = vec![authmonkey::config::Policy {
         host: "App.Example.com".into(),
         groups: vec!["staff".into()],
+        require_mfa: None,
     }];
     assert!(cfg.validate().is_ok());
     assert!(cfg.policy_for("app.example.com:443").is_some());
@@ -621,6 +637,7 @@ async fn policy_requires_group_for_host() {
     cfg.policies = vec![authmonkey::config::Policy {
         host: "private.example.com".into(),
         groups: vec!["staff".into()],
+        require_mfa: None,
     }];
     let store = Arc::new(Store::open(&cfg.database).unwrap());
     let hash = crypto::hash_password(b"correct horse battery").unwrap();
@@ -921,7 +938,7 @@ async fn oauth_issuer_flow_for_mcp_clients() {
         r#"{"redirect_uris":["http://127.0.0.1:9911/cb"],"client_name":"DCR app","token_endpoint_auth_method":"none"}"#,
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::CREATED);
     let dcr = body_string(resp).await;
     assert!(dcr.contains("gk-"), "dcr={dcr}");
 
@@ -1738,7 +1755,17 @@ async fn authorize_rejects_scope_beyond_client() {
         "/authorize?client_id=web&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&response_type=code&scope=openid%20mcp&code_challenge={challenge}&code_challenge_method=S256"
     );
     let resp = send(&router, "GET", &url, &[("cookie", cookie.as_str())], "").await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let loc = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        loc.starts_with("https://app.example.com/cb?error=invalid_scope"),
+        "loc={loc}"
+    );
     let url = url.replace("openid%20mcp", "mcp");
     let resp = send(&router, "GET", &url, &[("cookie", cookie.as_str())], "").await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1770,7 +1797,7 @@ async fn dynamic_registration_rejects_fake_loopback() {
         r#"{"redirect_uris":["http://localhost:9911/cb"],"client_name":"Local App"}"#,
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::CREATED);
     let resp = send(
         &router,
         "POST",
@@ -2004,4 +2031,900 @@ async fn revoke_is_scoped_to_the_owning_client() {
             .unwrap()
             .is_none()
     );
+}
+
+fn add_public_client(store: &Store, id: &str, scopes: Vec<&str>) {
+    store
+        .upsert_client(&authmonkey::store::Client {
+            id: id.into(),
+            name: id.into(),
+            secret_hash: String::new(),
+            redirect_uris: vec!["https://app.example.com/cb".into()],
+            scopes: scopes.into_iter().map(str::to_owned).collect(),
+            allow_client_credentials: false,
+            allow_introspect: false,
+            source: "config".into(),
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn disabled_account_cannot_exchange_code_or_refresh_token() {
+    let (router, store, _dir) = setup();
+    add_public_client(&store, "web", vec!["mcp"]);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    let now = authmonkey::now();
+    let (verifier, challenge) = pkce_pair();
+    let code = "code-disabled";
+    store
+        .create_code(
+            &crypto::hex(&crypto::token_hash(code.as_bytes())),
+            alice.id,
+            "web",
+            "https://app.example.com/cb",
+            "mcp",
+            &challenge,
+            "",
+            "",
+            now,
+        )
+        .unwrap();
+    let refresh = "refresh-disabled";
+    store
+        .put_refresh_token(
+            &crypto::hex(&crypto::token_hash(refresh.as_bytes())),
+            alice.id,
+            "web",
+            "mcp",
+            "",
+            now,
+            3600,
+        )
+        .unwrap();
+    store
+        .put_access_token(
+            "access-disabled",
+            Some(alice.id),
+            "web",
+            "mcp",
+            "",
+            now,
+            3600,
+        )
+        .unwrap();
+    store.set_enabled("alice", false).unwrap();
+    assert!(
+        store
+            .find_access_token("access-disabled", now)
+            .unwrap()
+            .is_none()
+    );
+    let form = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&client_id=web&code_verifier={verifier}"
+    );
+    let resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(resp).await.contains("disabled"));
+    let form = format!("grant_type=refresh_token&refresh_token={refresh}&client_id=web");
+    let resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn totp_replay_and_recovery_codes() {
+    let (router, store, _dir) = setup();
+    let secret = crypto::base32(b"12345678901234567890");
+    store.set_totp_secret("alice", &secret).unwrap();
+    store.set_totp_enabled("alice", true).unwrap();
+    let alice = store.find_user("alice").unwrap().unwrap();
+    let step = (authmonkey::now() as u64 / 30) as i64;
+    assert!(store.consume_totp_step("alice", step).unwrap());
+    assert!(!store.consume_totp_step("alice", step).unwrap());
+
+    let recovery = crypto::recovery_code().unwrap();
+    let hash = crypto::recovery_code_hash(&recovery).unwrap();
+    store.replace_recovery_codes(alice.id, &[hash]).unwrap();
+
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let form =
+        format!("username=alice&password=correct%20horse%20battery&csrf={csrf}&rd=%2Faccount");
+    let resp = send(
+        &router,
+        "POST",
+        "/login",
+        &login_headers(&csrf_cookie),
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let totp_cookie = cookie_pair(set_cookie(&resp, "am_totp").unwrap());
+    let totp_csrf = hidden_csrf(&body_string(resp).await);
+    let headers = [
+        ("cookie", totp_cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let resp = send(
+        &router,
+        "POST",
+        "/login/totp",
+        &headers,
+        &format!("code={recovery}&csrf={totp_csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(set_cookie(&resp, "am_session").is_some());
+
+    // The recovery code is single-use.
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let form = format!("username=alice&password=correct%20horse%20battery&csrf={csrf}&rd=%2F");
+    let resp = send(
+        &router,
+        "POST",
+        "/login",
+        &login_headers(&csrf_cookie),
+        &form,
+    )
+    .await;
+    let totp_cookie = cookie_pair(set_cookie(&resp, "am_totp").unwrap());
+    let totp_csrf = hidden_csrf(&body_string(resp).await);
+    let headers = [
+        ("cookie", totp_cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let resp = send(
+        &router,
+        "POST",
+        "/login/totp",
+        &headers,
+        &format!("code={recovery}&csrf={totp_csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn password_reset_flow_revokes_sessions_and_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.password_reset = Some(true);
+    cfg.smtp = Some(authmonkey::config::SmtpConfig {
+        host: "localhost".into(),
+        port: 25,
+        from: "auth@example.com".into(),
+        username: None,
+        password_env: None,
+        mode: Some("plain".into()),
+        dev_echo: Some(true),
+    });
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    add_public_client(&store, "web", vec!["mcp"]);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    let now = authmonkey::now();
+    let session_token = crypto::random_token().unwrap();
+    store
+        .create_session(alice.id, &crypto::token_hash(&session_token), now, 3600)
+        .unwrap();
+    store
+        .put_access_token(
+            "reset-access-token",
+            Some(alice.id),
+            "web",
+            "mcp",
+            "",
+            now,
+            3600,
+        )
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    let resp = send(&router, "GET", "/login/reset", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let resp = send(
+        &router,
+        "POST",
+        "/login/reset",
+        &[
+            ("cookie", csrf_cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("email=alice%40example.com&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (_, _, link) = store
+        .latest_audit("password_reset_sent")
+        .unwrap()
+        .expect("reset audit row");
+    let token = link.rsplit('/').next().unwrap().to_string();
+
+    let resp = send(&router, "GET", &format!("/reset/{token}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let resp = send(
+        &router,
+        "POST",
+        &format!("/reset/{token}"),
+        &[
+            ("cookie", csrf_cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("password=brand-new-password&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let user = store.find_user("alice").unwrap().unwrap();
+    assert!(crypto::verify_password(
+        b"brand-new-password",
+        &user.password_hash
+    ));
+    assert!(
+        store
+            .session_user(&crypto::token_hash(&session_token), now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .find_access_token("reset-access-token", now)
+            .unwrap()
+            .is_none()
+    );
+    // Single use.
+    let resp = send(&router, "GET", &format!("/reset/{token}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn throttle_shared_between_username_and_email_login() {
+    let (router, _store, _dir) = setup();
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    for _ in 0..5 {
+        let form =
+            format!("username=alice%40example.com&password=wrong-wrong-wrong&csrf={csrf}&rd=/");
+        let resp = send(
+            &router,
+            "POST",
+            "/login",
+            &login_headers(&csrf_cookie),
+            &form,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let form = format!("username=alice&password=correct%20horse%20battery&csrf={csrf}&rd=/");
+    let resp = send(
+        &router,
+        "POST",
+        "/login",
+        &login_headers(&csrf_cookie),
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[test]
+fn session_idle_timeout() {
+    let (_router, store, _dir) = setup();
+    let token = crypto::random_token().unwrap();
+    let hash = crypto::token_hash(&token);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store.create_session(alice.id, &hash, 1000, 7200).unwrap();
+    assert!(
+        store
+            .session_user_idle(&hash, 2000, 1800)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .session_user_idle(&hash, 3000, 1800)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.session_user_idle(&hash, 3000, 0).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn verify_enforces_mfa_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.require_mfa = Some(true);
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    store.add_group("alice", "admins").unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+    let token = crypto::random_token().unwrap();
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(
+            alice.id,
+            &crypto::token_hash(&token),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&token));
+    let headers = [
+        ("cookie", cookie.as_str()),
+        ("x-forwarded-host", "app.example.com"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-method", "GET"),
+    ];
+    let resp = send(&router, "GET", "/api/verify", &headers, "").await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(body_string(resp).await.contains("mfa_required"));
+
+    store
+        .set_totp_secret("alice", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        .unwrap();
+    store.set_totp_enabled("alice", true).unwrap();
+    let resp = send(&router, "GET", "/api/verify", &headers, "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admin_user_management_flow() {
+    let (router, store, _dir) = setup();
+    let token = crypto::random_token().unwrap();
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(
+            alice.id,
+            &crypto::token_hash(&token),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&token));
+    let resp = send(&router, "GET", "/admin", &[("cookie", cookie.as_str())], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("/admin/users/create"));
+    let csrf = hidden_csrf(&page);
+    let headers = [
+        ("cookie", cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/create",
+        &headers,
+        &format!("csrf={csrf}&username=bob&password=bob-password-1&display=Bob&email=bob%40example.com&groups=staff,beta"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let bob = store.find_user("bob").unwrap().unwrap();
+    let bob_row = store
+        .list_users()
+        .unwrap()
+        .into_iter()
+        .find(|u| u.username == "bob")
+        .unwrap();
+    assert_eq!(
+        bob_row.groups,
+        vec!["beta".to_string(), "staff".to_string()]
+    );
+
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/profile",
+        &headers,
+        &format!("csrf={csrf}&username=bob&display=Bobby&email=bobby%40example.com"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let bob_updated = store.find_user("bob").unwrap().unwrap();
+    assert_eq!(bob_updated.display_name, "Bobby");
+    assert_eq!(bob_updated.email, "bobby@example.com");
+
+    let bob_session = crypto::random_token().unwrap();
+    store
+        .create_session(
+            bob.id,
+            &crypto::token_hash(&bob_session),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/toggle",
+        &headers,
+        &format!("csrf={csrf}&username=bob&enabled=0"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(!store.find_user("bob").unwrap().unwrap().enabled);
+    assert!(
+        store
+            .session_user(&crypto::token_hash(&bob_session), authmonkey::now())
+            .unwrap()
+            .is_none()
+    );
+
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/toggle",
+        &headers,
+        &format!("csrf={csrf}&username=bob&enabled=1"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(store.find_user("bob").unwrap().unwrap().enabled);
+
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/password",
+        &headers,
+        &format!("csrf={csrf}&username=bob&password=new-bob-password"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let bob_after = store.find_user("bob").unwrap().unwrap();
+    assert!(crypto::verify_password(
+        b"new-bob-password",
+        &bob_after.password_hash
+    ));
+
+    store
+        .set_totp_secret("bob", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        .unwrap();
+    store.set_totp_enabled("bob", true).unwrap();
+    store
+        .add_webauthn_credential("cred-1", bob.id, "{}", "passkey")
+        .unwrap();
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/mfa-reset",
+        &headers,
+        &format!("csrf={csrf}&username=bob"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(!store.find_user("bob").unwrap().unwrap().totp_enabled);
+    assert!(store.list_webauthn_credentials(bob.id).unwrap().is_empty());
+
+    let now = authmonkey::now();
+    store.throttle_fail_limit("bob", now, 5, 15, 900).unwrap();
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/unlock",
+        &headers,
+        &format!("csrf={csrf}&username=bob"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(store.throttle_check("bob", now).unwrap().is_none());
+
+    let bob_session2 = crypto::random_token().unwrap();
+    store
+        .create_session(
+            bob.id,
+            &crypto::token_hash(&bob_session2),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/revoke",
+        &headers,
+        &format!("csrf={csrf}&username=bob"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(
+        store
+            .session_user(&crypto::token_hash(&bob_session2), authmonkey::now())
+            .unwrap()
+            .is_none()
+    );
+
+    // Self-delete is refused.
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/delete",
+        &headers,
+        &format!("csrf={csrf}&username=alice"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(store.find_user("alice").unwrap().is_some());
+
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/delete",
+        &headers,
+        &format!("csrf={csrf}&username=bob"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(store.find_user("bob").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn password_change_revokes_oauth_tokens() {
+    let (router, store, _dir) = setup();
+    add_public_client(&store, "web", vec!["mcp"]);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    let now = authmonkey::now();
+    store
+        .put_access_token(
+            "pw-change-token",
+            Some(alice.id),
+            "web",
+            "mcp",
+            "",
+            now,
+            3600,
+        )
+        .unwrap();
+    let token = crypto::random_token().unwrap();
+    store
+        .create_session(alice.id, &crypto::token_hash(&token), now, 3600)
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&token));
+    let resp = send(
+        &router,
+        "GET",
+        "/account",
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let resp = send(
+        &router,
+        "POST",
+        "/account/password",
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("current=correct%20horse%20battery&new=brand-new-pw-1&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        store
+            .find_access_token("pw-change-token", now)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn refresh_scope_validation_does_not_burn_token() {
+    let (router, store, _dir) = setup();
+    add_public_client(&store, "web", vec!["mcp"]);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    let now = authmonkey::now();
+    let refresh = "refresh-scope-test";
+    store
+        .put_refresh_token(
+            &crypto::hex(&crypto::token_hash(refresh.as_bytes())),
+            alice.id,
+            "web",
+            "mcp",
+            "",
+            now,
+            3600,
+        )
+        .unwrap();
+    let form =
+        format!("grant_type=refresh_token&refresh_token={refresh}&client_id=web&scope=openid");
+    let resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(resp).await.contains("invalid_scope"));
+    // The rejected scope request must not have marked the token used.
+    let form = format!("grant_type=refresh_token&refresh_token={refresh}&client_id=web");
+    let resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn logout_redirects_only_to_safe_targets() {
+    let (router, store, _dir) = setup();
+    let token = crypto::random_token().unwrap();
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(
+            alice.id,
+            &crypto::token_hash(&token),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&token));
+    let resp = send(
+        &router,
+        "GET",
+        "/logout?post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fgood",
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("value=\"https://app.example.com/good\""));
+    let csrf = hidden_csrf(&page);
+    let resp = send(
+        &router,
+        "POST",
+        "/logout",
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("csrf={csrf}&rd=https%3A%2F%2Fapp.example.com%2Fgood"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers().get(header::LOCATION).unwrap(),
+        "https://app.example.com/good"
+    );
+    assert!(
+        store
+            .session_user(&crypto::token_hash(&token), authmonkey::now())
+            .unwrap()
+            .is_none()
+    );
+
+    // Unsafe rd is rejected: falls back to the signed-out page.
+    let token2 = crypto::random_token().unwrap();
+    store
+        .create_session(
+            alice.id,
+            &crypto::token_hash(&token2),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let cookie2 = format!("am_session={}", crypto::hex(&token2));
+    let resp = send(
+        &router,
+        "GET",
+        "/logout",
+        &[("cookie", cookie2.as_str())],
+        "",
+    )
+    .await;
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let resp = send(
+        &router,
+        "POST",
+        "/logout",
+        &[
+            ("cookie", cookie2.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("csrf={csrf}&rd=https%3A%2F%2Fevil.example%2F"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("Signed out"));
+}
+
+#[tokio::test]
+async fn otp_request_response_is_uniform_for_unknown_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.email_otp = Some(true);
+    cfg.smtp = Some(authmonkey::config::SmtpConfig {
+        host: "localhost".into(),
+        port: 25,
+        from: "auth@example.com".into(),
+        username: None,
+        password_env: None,
+        mode: Some("plain".into()),
+        dev_echo: Some(true),
+    });
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+    let resp = send(&router, "GET", "/login/otp", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let headers = [
+        ("cookie", csrf_cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let resp = send(
+        &router,
+        "POST",
+        "/login/otp",
+        &headers,
+        &format!("email=nobody%40example.com&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("name=\"token\""), "body={body}");
+    assert!(store.latest_audit("email_otp_sent").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cli_user_lifecycle_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cli.db");
+    let cfg_path = dir.path().join("authmonkey.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "database = \"{}\"\npublic_url = \"http://127.0.0.1:7272\"\nsession_ttl_secs = 3600\n",
+            db.display()
+        ),
+    )
+    .unwrap();
+    let cfg_str = cfg_path.to_str().unwrap().to_string();
+    let pw_file = dir.path().join("pw");
+    std::fs::write(&pw_file, "bob-password-1\n").unwrap();
+    let pw_str = pw_file.to_str().unwrap().to_string();
+
+    let run = |args: &[&str]| -> i32 {
+        let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        authmonkey::cli::run(&v).unwrap()
+    };
+    assert_eq!(
+        run(&[
+            "user",
+            "add",
+            "bob",
+            "--group",
+            "staff",
+            "--password-file",
+            &pw_str,
+            "--config",
+            &cfg_str
+        ]),
+        0
+    );
+    assert_eq!(run(&["--version"]), 0);
+    let store = Store::open(&db).unwrap();
+    let bob = store.find_user("bob").unwrap().unwrap();
+    assert!(crypto::verify_password(
+        b"bob-password-1",
+        &bob.password_hash
+    ));
+    assert_eq!(
+        store
+            .list_users()
+            .unwrap()
+            .into_iter()
+            .find(|u| u.username == "bob")
+            .unwrap()
+            .groups,
+        vec!["staff".to_string()]
+    );
+
+    store
+        .set_totp_secret("bob", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        .unwrap();
+    store.set_totp_enabled("bob", true).unwrap();
+    store
+        .add_webauthn_credential("cred-cli", bob.id, "{}", "key")
+        .unwrap();
+    store
+        .create_session(bob.id, &[1u8; 32], authmonkey::now(), 3600)
+        .unwrap();
+    store
+        .throttle_fail_limit("bob", authmonkey::now(), 5, 15, 900)
+        .unwrap();
+    assert_eq!(run(&["user", "unlock", "bob", "--config", &cfg_str]), 0);
+    assert!(
+        store
+            .throttle_check("bob", authmonkey::now())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(run(&["user", "mfa-reset", "bob", "--config", &cfg_str]), 0);
+    assert!(!store.find_user("bob").unwrap().unwrap().totp_enabled);
+    assert!(store.list_webauthn_credentials(bob.id).unwrap().is_empty());
+    assert!(
+        store
+            .session_user(&[1u8; 32], authmonkey::now())
+            .unwrap()
+            .is_none()
+    );
+    store
+        .create_session(bob.id, &[2u8; 32], authmonkey::now(), 3600)
+        .unwrap();
+    assert_eq!(
+        run(&["user", "sessions-revoke", "bob", "--config", &cfg_str]),
+        0
+    );
+    assert!(
+        store
+            .session_user(&[2u8; 32], authmonkey::now())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        run(&["user", "enable", "bob", "off", "--config", &cfg_str]),
+        0
+    );
+    assert!(!store.find_user("bob").unwrap().unwrap().enabled);
+    std::fs::write(&pw_file, "new-bob-password\n").unwrap();
+    assert_eq!(
+        run(&[
+            "user",
+            "passwd",
+            "bob",
+            "--password-file",
+            &pw_str,
+            "--config",
+            &cfg_str
+        ]),
+        0
+    );
+    assert!(crypto::verify_password(
+        b"new-bob-password",
+        &store.find_user("bob").unwrap().unwrap().password_hash
+    ));
+    assert_eq!(
+        run(&["user", "rm", "bob", "--yes", "--config", &cfg_str]),
+        0
+    );
+    assert!(store.find_user("bob").unwrap().is_none());
 }
