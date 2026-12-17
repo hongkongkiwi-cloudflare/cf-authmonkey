@@ -1,0 +1,95 @@
+name: Test & Build OPNsense Plugin
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (SHA-256)
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust tests
+        run: cargo test --locked
+      - name: PHP syntax checks
+        run: find plugin/src -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Shell syntax checks
+        run: |
+          for f in scripts/*.sh plugin/scripts/*.sh plugin/src/etc/rc.d/os_authmonkey plugin/src/opnsense/scripts/OPNsense/AuthMonkey/*.sh; do
+            sh -n "$f"
+          done
+      - name: XML & JSON validation
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          for p in pathlib.Path("plugin/src").rglob("*.xml"):
+              ET.parse(p)
+          json.loads(pathlib.Path("plugin/src/opnsense/version/authmonkey").read_text())
+          print("XML/JSON OK")
+          PY
+
+  build-freebsd-pkg:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository (SHA-256)
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+      - name: Build FreeBSD binary & .pkg
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.2"
+          usesh: true
+          prepare: |
+            pkg install -y curl
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            "$HOME/.cargo/bin/rustup" toolchain install stable --profile minimal
+          run: |
+            export PATH="$HOME/.cargo/bin:$PATH"
+            sh ./scripts/build-freebsd.sh
+            mkdir -p dist
+            cp target/release/authmonkey dist/authmonkey-freebsd14-amd64
+            chmod 0755 dist/authmonkey-freebsd14-amd64
+            AUTHMONKEY_BIN="$GITHUB_WORKSPACE/target/release/authmonkey" sh plugin/scripts/build-pkg.sh
+            ls -lh dist/ plugin/dist/
+      - name: Upload FreeBSD binary & package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: os-authmonkey-freebsd-amd64
+          path: |
+            dist/authmonkey-freebsd14-amd64
+            plugin/dist/*.pkg
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/authmonkey-freebsd14-amd64
+            plugin/dist/*.pkg
+      - name: Notify opnsense-packages catalog
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+        run: |
+          if [ -z "$PACKAGES_TOKEN" ]; then
+            echo "PACKAGES_TOKEN not set; catalog refreshes on the weekly schedule (see opnsense-packages README)."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $PACKAGES_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/hongkongkiwi-opnsense/opnsense-packages/dispatches \
+            -d '{"event_type":"pkg-published"}'

@@ -1,8 +1,10 @@
 # authmonkey
 
+[![CI](https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/actions/workflows/release.yml)
+
 A small self-hosted identity provider in Rust, with its own user database,
 designed to sit in front of everything on an OPNsense box. Part of the
-[`hongkongkiwi-home`](https://github.com/hongkongkiwi-home) OPNsense plugin
+[`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) OPNsense plugin
 collection.
 
 This repository ships the standalone `authmonkey` service — a **forward-auth
@@ -12,8 +14,8 @@ OIDC authorization server** (discovery, PKCE `/authorize`, `/token`, RFC 7591
 `/register`, RFC 7662 `/introspect`, RFC 7009 `/revoke` with opaque tokens),
 and a `/account` **self-service portal** — along with the
 [os-authmonkey plugin](#opnsense-plugin) in [`plugin/`](plugin/) that wraps
-the service in OPNsense GUI pages. Signed JWT/JWKS ID tokens and MFA
-(TOTP/passkeys) remain on the roadmap.
+the service in OPNsense GUI pages. Signed JWT/JWKS ID tokens and WebAuthn
+passkeys remain on the roadmap.
 
 ## Why this shape
 
@@ -140,10 +142,10 @@ app1.example.com {
   detail), OAuth logins, and logout, with automatic retention pruning on login
   (`audit_retention_days`, default 90).
 
-Remaining gaps: MFA/TOTP and WebAuthn/passkeys, email OTP codes, signed
-JWT/JWKS ID tokens, and unauthenticated forgotten-password reset flows
-(logged-in users can change their password at `/account`, and admins can
-reset passwords via the CLI or the OPNsense plugin GUI).
+Remaining gaps: WebAuthn/passkeys, signed JWT/JWKS ID tokens, and
+unauthenticated forgotten-password reset flows (logged-in users can change
+their password at `/account`, and admins can reset passwords via the CLI or
+the OPNsense plugin GUI).
 
 ## External login providers (Google, GitHub, any OIDC)
 
@@ -310,7 +312,7 @@ verify → login → verify; recorded in the repo history message.
 ## OPNsense plugin
 
 [`plugin/`](plugin/) contains the `os-authmonkey` wrapper, modeled on the
-[`hongkongkiwi-home`](https://github.com/hongkongkiwi-home) `opnsense-os-*`
+[`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) `opnsense-os-*`
 house style: MVC pages for service control, base settings, and user
 management; a configd template that renders the base TOML plus the admin's
 extra config; an rc script running the service as an unprivileged `authmonkey`
@@ -319,20 +321,19 @@ producing a `pkg create` package.
 
 ### Distribution and current install status
 
-No tagged `v*` `.pkg` release has been published yet, so `os-authmonkey` is
-**not yet live** in the `opnsense-packages` catalog. Once a `v*` `.pkg`
-release is published, it will be distributed via the unified
-[`hongkongkiwi-home/opnsense-packages`](https://github.com/hongkongkiwi-home/opnsense-packages)
-repository — bootstrap the repo on OPNsense with:
+The tagged `v0.4.2` release publishes `os-authmonkey-0.4.2.pkg`, and the
+plugin is listed in the unified
+[`hongkongkiwi-opnsense/opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages)
+catalog manifest. Bootstrap the repo on OPNsense with:
 
 ```sh
-fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-home/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
+fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-opnsense/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
 ```
 
 and install `os-authmonkey` from **System → Firmware → Plugins** (or
 `pkg install os-authmonkey`).
 
-Until packaged releases are published, build from source on FreeBSD/OPNsense:
+To build from source on FreeBSD/OPNsense:
 
 - **Build the binary**: run [`scripts/build-freebsd.sh`](scripts/build-freebsd.sh)
   on FreeBSD 14+ / OPNsense (`pkg install rust`).
