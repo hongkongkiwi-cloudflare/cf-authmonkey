@@ -125,12 +125,7 @@ pub async fn groups_post(
     };
     let username = username.trim().to_string();
     let group = group.trim().to_string();
-    if username.is_empty()
-        || group.is_empty()
-        || !group
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if username.is_empty() || !crate::config::valid_group_name(&group) {
         return Ok(message_page(
             StatusCode::BAD_REQUEST,
             "Admin",

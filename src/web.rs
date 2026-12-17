@@ -33,7 +33,7 @@ const MAX_PASSWORD_LEN: usize = 1024;
 /// Cap concurrent Argon2 runs: each burns ~19 MiB, and the box this runs on
 /// may have very little memory to spare.
 const MAX_HASH_CONCURRENCY: usize = 4;
-const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 pub struct App {
     pub cfg: Config,
@@ -118,6 +118,10 @@ pub fn router(app: App) -> Router {
         .route("/admin/clients", post(crate::admin::clients_post))
         .route("/introspect", post(crate::issuer::introspect))
         .route("/revoke", post(crate::issuer::revoke))
+        .route(
+            "/userinfo",
+            get(crate::issuer::userinfo).post(crate::issuer::userinfo),
+        )
         .route("/register", post(crate::issuer::register))
         .route(
             "/.well-known/oauth-authorization-server",
@@ -162,6 +166,8 @@ pub fn router(app: App) -> Router {
         .route("/api/verify", get(verify))
         .route("/healthz", get(healthz))
         .route("/style.css", get(style_css))
+        .route("/passkey-login.js", get(passkey_login_js))
+        .route("/passkeys.js", get(passkeys_js))
         .layer(DefaultBodyLimit::max(MAX_LOGIN_BODY))
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
@@ -308,7 +314,10 @@ pub(crate) fn auth_cookie(
         .max_age(cookie::time::Duration::seconds(max_age.as_secs() as i64));
     // A cookie `Domain` attribute must be a DNS name; on IP-only hosts the
     // cookie stays host-only, which is what browsers accept.
-    if let Some(domain) = cfg.cookie_domain().filter(|d| !crate::config::is_ip_literal(d)) {
+    if let Some(domain) = cfg
+        .cookie_domain()
+        .filter(|d| !crate::config::is_ip_literal(d))
+    {
         b = b.domain(domain.to_owned());
     }
     if cfg.secure() {
@@ -324,7 +333,10 @@ fn unset_cookie(cfg: &Config, name: &str) -> Cookie<'static> {
         .max_age(cookie::time::Duration::seconds(0));
     // A cookie `Domain` attribute must be a DNS name; on IP-only hosts the
     // cookie stays host-only, which is what browsers accept.
-    if let Some(domain) = cfg.cookie_domain().filter(|d| !crate::config::is_ip_literal(d)) {
+    if let Some(domain) = cfg
+        .cookie_domain()
+        .filter(|d| !crate::config::is_ip_literal(d))
+    {
         b = b.domain(domain.to_owned());
     }
     if cfg.secure() {
@@ -342,7 +354,7 @@ pub fn safe_rd(rd: &str, cookie_domain: Option<&str>) -> String {
     if rd.is_empty() || rd.len() > 2048 {
         return "/".into();
     }
-    if rd.bytes().any(|b| b < 0x21 || b == 0x7f) {
+    if rd.bytes().any(|b| b < 0x21 || b == 0x7f) || rd.contains('\\') {
         return "/".into();
     }
     if rd.starts_with('/') && !rd.starts_with("//") && !rd.starts_with("/\\") {
@@ -359,16 +371,38 @@ pub fn safe_rd(rd: &str, cookie_domain: Option<&str>) -> String {
     }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
-    if authority.starts_with('[') {
-        return "/".into(); // IPv6 literal never matches a DNS cookie domain
+    // Never accept userinfo or backslashes in the authority; browsers treat
+    // backslash as a path separator in special schemes, which turns
+    // `https://evil\@app.example.com` into a host of `evil`.
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return "/".into();
     }
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = authority
-        .split_once(':')
-        .map_or(authority, |(h, _)| h)
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some(close) = stripped.find(']') else {
+            return "/".into();
+        };
+        let after = &stripped[close + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return "/".into();
+        }
+        stripped[..close].to_ascii_lowercase()
+    } else {
+        authority
+            .split_once(':')
+            .map_or(authority, |(h, _)| h)
+            .to_ascii_lowercase()
+    };
+    let domain = domain
+        .trim_start_matches('[')
+        .trim_end_matches(']')
         .to_ascii_lowercase();
-    let domain = domain.to_ascii_lowercase();
-    if host == domain || host.ends_with(&format!(".{domain}")) {
+    if crate::config::is_ip_literal(&domain) {
+        if host == domain {
+            rd.to_string()
+        } else {
+            "/".into()
+        }
+    } else if host == domain || host.ends_with(&format!(".{domain}")) {
         rd.to_string()
     } else {
         "/".into()
@@ -395,6 +429,15 @@ fn authority_of(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     Some(rest[..end].to_ascii_lowercase())
+}
+
+fn authority_host(authority: &str) -> Option<String> {
+    if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        return Some(authority[1..close].to_ascii_lowercase());
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 fn same_origin(public_url: &str, origin: &str) -> bool {
@@ -545,6 +588,7 @@ async fn login_post(
     match verify_bounded(&app, password, &hash).await {
         Verify::Pass if user_id.is_some() && enabled => {
             let user_auth = known.as_ref().expect("checked above");
+            app.store.throttle_clear(&username)?;
             if user_auth.totp_enabled {
                 // Password verified; the factor challenge completes sign-in.
                 let csrf = crypto::hex(&crypto::random_token()?);
@@ -565,7 +609,6 @@ async fn login_post(
                 return Ok((jar, body).into_response());
             }
             let id = user_id.expect("checked above");
-            app.store.throttle_clear(&username)?;
             app.store.purge_expired_sessions(now)?;
             app.store.purge_oauth(now)?;
             if app.cfg.audit_retention_days > 0 {
@@ -586,6 +629,11 @@ async fn login_post(
             ));
             Ok((jar, Redirect::to(&rd)).into_response())
         }
+        Verify::Busy => Ok(message_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign in",
+            "The server is busy right now. Wait a moment and try again.".into(),
+        )),
         outcome => {
             let disabled = matches!(outcome, Verify::Pass) && known.is_some() && !enabled;
             Ok(deny_login(&app, &headers, form, rd, username, disabled))
@@ -963,6 +1011,13 @@ async fn totp_challenge_post(
             "Account not found.".into(),
         ));
     };
+    if !user.enabled {
+        return Ok(message_page(
+            StatusCode::FORBIDDEN,
+            "Sign in",
+            "This account is disabled.".into(),
+        ));
+    }
     let Some(secret) = app.store.totp_secret_for(&user.username)? else {
         // Factor was disabled mid-flight; finish the sign-in without it.
         return finish_session(app, jar, pending, user.id, user.username).await;
@@ -1010,15 +1065,21 @@ async fn finish_session(
     jar: CookieJar,
     pending: PendingLogin,
     user_id: i64,
-    _username: String,
+    username: String,
 ) -> Result<Response, AppError> {
     let now = crate::now();
+    app.store.throttle_clear(&username)?;
     app.store.purge_expired_sessions(now)?;
     app.store.purge_oauth(now)?;
+    if app.cfg.audit_retention_days > 0 {
+        app.store
+            .prune_audit(now - (app.cfg.audit_retention_days * 86400) as i64)?;
+    }
     let token = crypto::random_token()?;
     let token_hash = crypto::token_hash(&token).to_vec();
     app.store
         .create_session(user_id, &token_hash, now, app.cfg.session_ttl_secs as i64)?;
+    app.store.audit("login_success", &username, "", "totp")?;
     let jar = jar.remove(unset_cookie(&app.cfg, TOTP_COOKIE));
     let jar = jar.add(auth_cookie(
         &app.cfg,
@@ -1073,6 +1134,13 @@ async fn logout_post(
     Ok((jar, body).into_response())
 }
 
+/// Build a header value that cannot carry CR/LF or other control
+/// characters; provider-supplied display names and e-mails are untrusted.
+fn safe_header_value(value: &str) -> HeaderValue {
+    let cleaned: Vec<u8> = value.bytes().filter(|b| *b >= 0x20 && *b != 0x7f).collect();
+    HeaderValue::from_bytes(&cleaned).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
 /// Forward-auth endpoint, called by the reverse proxy (Caddy forward_auth)
 /// with the original request's headers. 2xx grants access and carries the
 /// identity headers; anything else is copied back to the client, so an
@@ -1118,20 +1186,25 @@ async fn verify(
         "groups": groups,
     })
     .to_string();
-    let mut resp = (
-        StatusCode::OK,
-        [
-            ("remote-user", user.username.as_str()),
-            ("remote-name", user.display_name.as_str()),
-            ("remote-email", user.email.as_str()),
-            ("remote-groups", groups.as_str()),
-            ("content-type", "application/json"),
-        ],
-        body,
-    )
-        .into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let mut resp = (StatusCode::OK, [("content-type", "application/json")], body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        HeaderName::from_static("remote-user"),
+        safe_header_value(&user.username),
+    );
+    h.insert(
+        HeaderName::from_static("remote-name"),
+        safe_header_value(&user.display_name),
+    );
+    h.insert(
+        HeaderName::from_static("remote-email"),
+        safe_header_value(&user.email),
+    );
+    h.insert(
+        HeaderName::from_static("remote-groups"),
+        safe_header_value(&groups),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
 }
 
@@ -1155,8 +1228,17 @@ fn unauthenticated(cfg: &Config, headers: &HeaderMap, fwd_host: &str) -> Respons
         let proto =
             header_str(headers, &HeaderName::from_static("x-forwarded-proto")).unwrap_or("https");
         let uri = header_str(headers, &HeaderName::from_static("x-forwarded-uri")).unwrap_or("/");
-        let original = format!("{proto}://{fwd_host}{uri}");
-        let login = format!("{}/login?rd={}", cfg.base_url(), percent_encode(&original));
+        let same_host = authority_of(&cfg.public_url)
+            .as_deref()
+            .and_then(authority_host)
+            .zip(authority_host(&fwd_host.to_ascii_lowercase()))
+            .is_some_and(|(a, b)| a == b);
+        let rd = if same_host {
+            uri.to_string()
+        } else {
+            format!("{proto}://{fwd_host}{uri}")
+        };
+        let login = format!("{}/login?rd={}", cfg.base_url(), percent_encode(&rd));
         return Redirect::to(login.as_str()).into_response();
     }
     let mut resp = (StatusCode::UNAUTHORIZED, "{\"error\":\"unauthenticated\"}").into_response();
@@ -1181,6 +1263,25 @@ async fn style_css() -> Response {
             (header::CACHE_CONTROL, "public, max-age=3600"),
         ],
         include_str!("../templates/style.css"),
+    )
+        .into_response()
+}
+
+async fn passkey_login_js() -> Response {
+    static_js(include_str!("../templates/passkey_login.js"))
+}
+
+async fn passkeys_js() -> Response {
+    static_js(include_str!("../templates/passkeys.js"))
+}
+
+fn static_js(src: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        src,
     )
         .into_response()
 }

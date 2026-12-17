@@ -48,6 +48,13 @@ authmonkey_precmd()
         echo "authmonkey: config missing: ${authmonkey_config}" >&2
         exit 1
     }
+    # Secrets (OAuth client secrets, SMTP password) live in a 0600 file that
+    # rc.subr does not load on its own; source and export it for the daemon.
+    if [ -f /etc/rc.conf.d/authmonkey_secrets ]; then
+        set -a
+        . /etc/rc.conf.d/authmonkey_secrets
+        set +a
+    fi
     # Safety net for upgrades: snapshot the database before a new binary
     # (possibly with schema migrations) touches it. Timestamped snapshots,
     # newest 7 kept. Best effort.
@@ -55,7 +62,9 @@ authmonkey_precmd()
         dest="${authmonkey_chdir}/backup-$(date +%Y%m%dT%H%M%S).db"
         su -m "${authmonkey_user}" -c "${procname} backup ${dest} --config ${authmonkey_config}" >/dev/null 2>&1 || \
             echo "authmonkey: pre-start backup failed (continuing)" >&2
-        ls -1t "${authmonkey_chdir}"/backup-2*.db 2>/dev/null | tail -n +8 | xargs rm -f 2>/dev/null || true
+        ls -1t "${authmonkey_chdir}"/backup-2*.db 2>/dev/null | tail -n +8 | while IFS= read -r f; do
+            rm -f "$f"
+        done
     fi
 }
 

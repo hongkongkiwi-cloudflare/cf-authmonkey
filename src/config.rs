@@ -176,9 +176,12 @@ impl Config {
         if let Some(domain) = &self.cookie_domain {
             let d = domain.to_ascii_lowercase();
             let d = d.trim_start_matches('.');
-            if d.is_empty() || !d.contains('.') || d.parse::<std::net::IpAddr>().is_ok() {
+            if d.is_empty() || (!is_ip_literal(d) && !d.contains('.')) || d.ends_with('.') {
                 anyhow::bail!("cookie_domain must be a DNS domain like example.com");
             }
+        }
+        if !self.listen.contains(':') {
+            anyhow::bail!("listen must be host:port");
         }
         let mut seen = std::collections::HashSet::new();
         for s in &self.sources {
@@ -187,6 +190,11 @@ impl Config {
             }
             if !seen.insert(s.id.clone()) {
                 anyhow::bail!("duplicate source id: {}", s.id);
+            }
+            for g in s.default_groups.iter().flatten() {
+                if !valid_group_name(g) {
+                    anyhow::bail!("source {} default group is invalid: {:?}", s.id, g);
+                }
             }
             if s.label.trim().is_empty() {
                 anyhow::bail!("source {} needs a label", s.id);
@@ -213,6 +221,11 @@ impl Config {
             if p.groups.is_empty() {
                 anyhow::bail!("policy for {} needs at least one group", p.host);
             }
+            for g in &p.groups {
+                if !valid_group_name(g) {
+                    anyhow::bail!("policy for {} has an invalid group: {:?}", p.host, g);
+                }
+            }
         }
         for c in &self.clients {
             if !is_slug(&c.id) {
@@ -225,13 +238,15 @@ impl Config {
                 anyhow::bail!("client {} needs at least one redirect_uri", c.id);
             }
             for uri in &c.redirect_uris {
-                let loopback =
-                    uri.starts_with("http://localhost") || uri.starts_with("http://127.0.0.1");
+                let loopback = is_loopback_uri(uri);
                 if !uri.starts_with("https://") && !loopback {
                     anyhow::bail!(
                         "client {} redirect_uri must be https (or loopback http): {uri}",
                         c.id
                     );
+                }
+                if uri.contains('#') || uri.chars().any(char::is_control) {
+                    anyhow::bail!("client {} redirect_uri is malformed: {uri}", c.id);
                 }
             }
         }
@@ -259,7 +274,9 @@ impl Config {
     /// Policy for a proxy host (port stripped, case-insensitive).
     pub fn policy_for(&self, host: &str) -> Option<&Policy> {
         let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-        self.policies.iter().find(|p| p.host == host)
+        self.policies
+            .iter()
+            .find(|p| p.host.eq_ignore_ascii_case(&host))
     }
 
     pub fn magic_enabled(&self) -> bool {
@@ -333,4 +350,38 @@ pub fn is_ip_literal(s: &str) -> bool {
         .trim_end_matches(']')
         .parse::<std::net::IpAddr>()
         .is_ok()
+}
+
+/// Group names end up in identity headers and TOML, so keep them boring.
+pub fn valid_group_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// True for an http:// URL whose host is exactly localhost/127.0.0.1/[::1].
+/// A plain `starts_with("http://localhost")` would wrongly accept
+/// `http://localhost.evil.com/`.
+pub fn is_loopback_uri(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("http://") else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    let host = if authority.starts_with('[') {
+        let Some(close) = authority.find(']') else {
+            return false;
+        };
+        &authority[..=close]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]"
+    )
 }

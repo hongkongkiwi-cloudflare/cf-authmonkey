@@ -37,7 +37,7 @@ pub fn build_webauthn(cfg: &crate::config::Config) -> anyhow::Result<Option<Weba
     if !cfg.passkeys_enabled() {
         return Ok(None);
     }
-    let rp_id = cfg.cookie_domain.as_deref().unwrap_or_default();
+    let rp_id = cfg.cookie_domain().unwrap_or_default();
     let origin = match Url::parse(cfg.base_url()) {
         Ok(u) => u,
         Err(e) => {
@@ -345,6 +345,14 @@ pub async fn login_finish(
             "Sign in",
             "This account is disabled.".into(),
         ));
+    }
+    // Persist counter / backup-state updates from the authenticator.
+    if let Some(stored) = app.store.webauthn_credential_json(&id_b64, user_id)?
+        && let Ok(mut passkey) = serde_json::from_str::<Passkey>(&stored)
+        && passkey.update_credential(&result) == Some(true)
+        && let Ok(updated) = serde_json::to_string(&passkey)
+    {
+        let _ = app.store.update_webauthn_credential(&id_b64, &updated);
     }
     let now = crate::now();
     app.store.purge_expired_sessions(now)?;

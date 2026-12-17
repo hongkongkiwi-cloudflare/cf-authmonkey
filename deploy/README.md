@@ -26,21 +26,22 @@ cp /tmp/authmonkey.toml.example /usr/local/etc/authmonkey/authmonkey.toml
 chmod 600 /usr/local/etc/authmonkey/authmonkey.toml
 ```
 
-Secrets for OAuth sources go into `/etc/rc.conf.d/authmonkey_secrets` (0600):
+Secrets for OAuth sources, OAuth clients, and SMTP go into
+`/etc/rc.conf.d/authmonkey_secrets` (0600, root-owned):
 
 ```sh
 AUTHMONKEY_GOOGLE_SECRET=...
 AUTHMONKEY_GITHUB_SECRET=...
+AUTHMONKEY_SMTP_PASSWORD=...
 ```
 
-and are exported by appending to `/etc/rc.conf.d/authmonkey`:
+The rc script sources and exports that file before starting the daemon, so
+the service sees them in its environment. Enable the service in
+`/etc/rc.conf.d/authmonkey`:
 
 ```sh
 authmonkey_enable=YES
 ```
-
-(the daemon runs via `daemon(8)` under the rc script, so rc.conf.d vars are in
-its environment.)
 
 ## 3. First user + start
 
@@ -100,6 +101,11 @@ then open `https://app1.example.com/` in a browser and sign in.
   uses for its generic OAuth source. SAML is not implemented (by design,
   milestone scope); SAML-only providers need an OIDC bridge (e.g. an
   Authentik instance as bridge).
+- Linking an existing account by e-mail or auto-provisioning requires the
+  provider to report `email_verified: true` (GitHub's verified
+  `/user/emails` list is used). Unverified e-mail claims are refused.
+- Passkeys require `passkeys = true` plus a DNS `cookie_domain` (an IP-only
+  `cookie_domain` works for forward-auth but disables WebAuthn).
 
 ## Uninstall
 

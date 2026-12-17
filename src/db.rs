@@ -209,6 +209,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "user_version", 6i64)
             .context("bump user_version")?;
     }
+    if version < 7 {
+        conn.execute_batch(SCHEMA_V7)
+            .context("apply schema v7 (oidc nonce)")?;
+        conn.pragma_update(None, "user_version", 7i64)
+            .context("bump user_version")?;
+    }
     Ok(())
 }
 
@@ -230,4 +236,8 @@ CREATE TABLE IF NOT EXISTS email_otps (
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );
+";
+
+const SCHEMA_V7: &str = "
+ALTER TABLE authorization_codes ADD COLUMN nonce TEXT NOT NULL DEFAULT '';
 ";

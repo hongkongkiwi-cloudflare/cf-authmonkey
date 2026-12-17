@@ -40,7 +40,8 @@ class UsersController extends \OPNsense\Base\ApiControllerBase
         }
         $pwfile = $this->writeSecret($password);
         $backend = new Backend();
-        $out = trim((string)$backend->configdRun("authmonkey useradd", [$username, $groups, $pwfile]));
+        $displayArg = $display === "" ? "-" : $display;
+        $out = trim((string)$backend->configdRun("authmonkey useradd", [$username, $groups, $pwfile, $displayArg]));
         @unlink($pwfile);
         if (str_contains($out, "created user")) {
             return ["result" => "saved"];

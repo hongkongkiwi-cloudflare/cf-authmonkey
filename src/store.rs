@@ -57,7 +57,8 @@ pub struct UserRow {
 /// One audit event row: (id, ts, event, username, remote, detail).
 pub type AuditRow = (i64, i64, String, String, String, String);
 
-fn backoff_secs(fail_count: i64) -> i64 {    let exp = (fail_count - THROTTLE_THRESHOLD).clamp(0, 6) as u32;
+fn backoff_secs(fail_count: i64) -> i64 {
+    let exp = (fail_count - THROTTLE_THRESHOLD).clamp(0, 6) as u32;
     (THROTTLE_LOCK_BASE_SECS * (1i64 << exp)).min(THROTTLE_LOCK_MAX_SECS)
 }
 
@@ -316,6 +317,35 @@ impl Store {
         )? > 0)
     }
 
+    /// Stored passkey JSON for one credential owned by `user_id`.
+    pub fn webauthn_credential_json(
+        &self,
+        id_b64: &str,
+        user_id: i64,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT passkey_json FROM webauthn_credentials WHERE id = ?1 AND user_id = ?2",
+                params![id_b64, user_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Persist updated passkey properties (sign-counter/backup flags) after
+    /// a successful assertion.
+    pub fn update_webauthn_credential(
+        &self,
+        id_b64: &str,
+        passkey_json: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn().execute(
+            "UPDATE webauthn_credentials SET passkey_json = ?2 WHERE id = ?1",
+            params![id_b64, passkey_json],
+        )? > 0)
+    }
+
     pub fn put_email_otp(
         &self,
         token_hash: &str,
@@ -392,7 +422,8 @@ impl Store {
     // ---- admin console ----
 
     /// Recent audit events, newest first: (id, ts, event, user, remote, detail).
-    pub fn list_audit(&self, limit: i64) -> Result<Vec<AuditRow>, StoreError> {        let conn = self.conn();
+    pub fn list_audit(&self, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
+        let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, ts, event, username, remote, detail FROM audit ORDER BY id DESC LIMIT ?1",
         )?;
@@ -466,9 +497,23 @@ impl Store {
     }
 
     pub fn delete_user(&self, username: &str) -> Result<bool, StoreError> {
-        let n = self
-            .conn()
-            .execute("DELETE FROM users WHERE username = ?1", params![username])?;
+        let conn = self.conn();
+        let Some(id) = conn
+            .query_row(
+                "SELECT id FROM users WHERE username = ?1",
+                params![username],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        conn.execute(
+            "DELETE FROM webauthn_credentials WHERE user_id = ?1",
+            params![id],
+        )?;
+        conn.execute("DELETE FROM email_otps WHERE user_id = ?1", params![id])?;
+        let n = conn.execute("DELETE FROM users WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
 
@@ -659,6 +704,18 @@ impl Store {
                 "SELECT id FROM users WHERE lower(email) = lower(?1) AND enabled = 1",
                 params![email],
                 |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Any account using this e-mail address, enabled or not: (id, enabled).
+    pub fn user_by_email_any(&self, email: &str) -> Result<Option<(i64, bool)>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, enabled FROM users WHERE lower(email) = lower(?1)",
+                params![email],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
             )
             .optional()?)
     }
@@ -911,11 +968,12 @@ impl Store {
         scope: &str,
         challenge: &str,
         resource: &str,
+        nonce: &str,
         now: i64,
     ) -> Result<(), StoreError> {
         self.conn().execute(
             "INSERT INTO authorization_codes (code_hash, user_id, client_id, redirect_uri, scope,
-                code_challenge, resource, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                code_challenge, resource, nonce, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 code_hash,
                 user_id,
@@ -924,6 +982,7 @@ impl Store {
                 scope,
                 challenge,
                 resource,
+                nonce,
                 now + 300
             ],
         )?;
@@ -936,7 +995,7 @@ impl Store {
             .conn()
             .query_row(
                 "DELETE FROM authorization_codes WHERE code_hash = ?1 AND expires_at > ?2
-                 RETURNING user_id, client_id, redirect_uri, scope, code_challenge, resource",
+                 RETURNING user_id, client_id, redirect_uri, scope, code_challenge, resource, nonce",
                 params![code_hash, now],
                 |r| {
                     Ok(CodeGrant {
@@ -946,6 +1005,7 @@ impl Store {
                         scope: r.get(3)?,
                         code_challenge: r.get(4)?,
                         resource: r.get(5)?,
+                        nonce: r.get(6)?,
                     })
                 },
             )
@@ -1109,25 +1169,28 @@ impl Store {
         Ok(())
     }
 
-    pub fn revoke_by_refresh(&self, hash: &str) -> Result<(), StoreError> {
+    /// Revoke a token (access or refresh) only if it belongs to `client_id`.
+    /// Revoking a refresh token also drops the whole family for that
+    /// user+client, and its current access tokens.
+    pub fn revoke_token_for_client(&self, hash: &str, client_id: &str) -> Result<(), StoreError> {
         let conn = self.conn();
-        let row: Option<(i64, String)> = conn
+        let refresh: Option<(i64, String)> = conn
             .query_row(
                 "SELECT user_id, client_id FROM refresh_tokens WHERE token_hash = ?1",
                 params![hash],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((user_id, client_id)) = row {
-            conn.execute(
-                "DELETE FROM refresh_tokens WHERE token_hash = ?1",
-                params![hash],
-            )?;
-            Self::revoke_client_tokens_conn(&conn, user_id, &client_id)?;
-        } else {
-            drop(conn);
-            self.delete_access_token(hash)?;
+        if let Some((user_id, owner)) = refresh {
+            if owner == client_id {
+                Self::revoke_client_tokens_conn(&conn, user_id, client_id)?;
+            }
+            return Ok(());
         }
+        conn.execute(
+            "DELETE FROM access_tokens WHERE token_hash = ?1 AND client_id = ?2",
+            params![hash, client_id],
+        )?;
         Ok(())
     }
 
@@ -1272,6 +1335,7 @@ pub struct CodeGrant {
     pub scope: String,
     pub code_challenge: String,
     pub resource: String,
+    pub nonce: String,
 }
 
 pub struct TokenInfo {

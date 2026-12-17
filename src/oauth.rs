@@ -181,6 +181,7 @@ pub fn decode_state_cookie(value: &str) -> Option<(String, String, String, Strin
 pub struct UpstreamIdentity {
     pub subject: String,
     pub email: Option<String>,
+    pub email_verified: bool,
     pub name: String,
 }
 
@@ -244,15 +245,17 @@ fn identify(
             .and_then(Value::as_i64)
             .map(|i| i.to_string())
             .ok_or_else(|| anyhow!("github: no user id"))?;
-        let mut email = user.get("email").and_then(Value::as_str).map(str::to_owned);
-        if email.as_deref().is_none_or(|v| v.trim().is_empty()) {
-            let emails: Value = get_json(
-                agent,
-                "https://api.github.com/user/emails",
-                access_token,
-                "application/vnd.github+json",
-            )?;
-            email = emails
+        // Only a verified address from /user/emails may be used to match or
+        // provision a local account.
+        let mut email = None;
+        let mut email_verified = false;
+        if let Ok(emails) = get_json(
+            agent,
+            "https://api.github.com/user/emails",
+            access_token,
+            "application/vnd.github+json",
+        ) {
+            let chosen = emails
                 .as_array()
                 .and_then(|arr| {
                     arr.iter()
@@ -267,6 +270,17 @@ fn identify(
                 .and_then(|x| x.get("email"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            if chosen.is_some() {
+                email = chosen;
+                email_verified = true;
+            }
+        }
+        if email.is_none() {
+            email = user
+                .get("email")
+                .and_then(Value::as_str)
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_owned);
         }
         let name = user
             .get("name")
@@ -277,6 +291,7 @@ fn identify(
         Ok(UpstreamIdentity {
             subject,
             email,
+            email_verified,
             name,
         })
     } else {
@@ -286,9 +301,21 @@ fn identify(
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("userinfo: no sub claim"))?;
+        let email = user
+            .get("email")
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned);
+        let email_verified = email.is_some()
+            && match user.get("email_verified") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => s.eq_ignore_ascii_case("true") || s == "1",
+                _ => false,
+            };
         Ok(UpstreamIdentity {
             subject,
-            email: user.get("email").and_then(Value::as_str).map(str::to_owned),
+            email,
+            email_verified,
             name: user
                 .get("name")
                 .and_then(Value::as_str)
@@ -334,48 +361,47 @@ pub fn map_identity(
         }
         return Ok(Mapped::Denied("account disabled".into()));
     }
-    let Some(email) = ident.email.clone().filter(|e| !e.trim().is_empty()) else {
+    let Some(email) = ident
+        .email
+        .clone()
+        .filter(|e| !e.trim().is_empty() && ident.email_verified)
+    else {
         return Ok(Mapped::Denied(
-            "the provider did not share an e-mail address".into(),
+            "the provider did not share a verified e-mail address".into(),
         ));
     };
-    if !src.auto_provision.unwrap_or(false) {
-        if let Some(uid) = store.user_id_by_email(&email)?
-            && let Some(u) = store.find_user_by_id(uid)?
-            && u.enabled
-        {
-            store.link_identity(&src.id, &ident.subject, uid, &email)?;
-            return Ok(Mapped::User {
-                user_id: u.id,
-                username: u.username,
-            });
+    if let Some((uid, enabled)) = store.user_by_email_any(&email)? {
+        if !enabled {
+            return Ok(Mapped::Denied("account disabled".into()));
         }
-        return Ok(Mapped::Denied("account not linked to this provider".into()));
-    }
-    let (user_id, username) = if let Some(uid) = store.user_id_by_email(&email)? {
         let username = store
             .find_user_by_id(uid)?
             .map(|u| u.username)
             .unwrap_or_default();
-        (uid, username)
-    } else {
-        let base = sanitize_username(email.split('@').next().unwrap_or("user"));
-        let mut username = base.clone();
-        let mut n = 2;
-        let id = loop {
-            match store.create_oauth_user(&username, &ident.name, &email) {
-                Ok(id) => break id,
-                Err(crate::store::StoreError::UsernameTaken) => {
-                    username = format!("{base}-{n}");
-                    n += 1;
-                    if n > 50 {
-                        return Err(anyhow!("cannot derive a free username for {email}"));
-                    }
+        store.link_identity(&src.id, &ident.subject, uid, &email)?;
+        return Ok(Mapped::User {
+            user_id: uid,
+            username,
+        });
+    }
+    if !src.auto_provision.unwrap_or(false) {
+        return Ok(Mapped::Denied("account not linked to this provider".into()));
+    }
+    let base = sanitize_username(email.split('@').next().unwrap_or("user"));
+    let mut username = base.clone();
+    let mut n = 2;
+    let user_id = loop {
+        match store.create_oauth_user(&username, &ident.name, &email) {
+            Ok(id) => break id,
+            Err(crate::store::StoreError::UsernameTaken) => {
+                username = format!("{base}-{n}");
+                n += 1;
+                if n > 50 {
+                    return Err(anyhow!("cannot derive a free username for {email}"));
                 }
-                Err(e) => return Err(e.into()),
             }
-        };
-        (id, username)
+            Err(e) => return Err(e.into()),
+        }
     };
     store.link_identity(&src.id, &ident.subject, user_id, &email)?;
     for group in src.default_groups.clone().unwrap_or_default() {

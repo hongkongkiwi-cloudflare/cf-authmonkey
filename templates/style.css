@@ -17,7 +17,8 @@ body {
 }
 
 main {
-  width: min(360px, 90vw);
+  width: min(760px, 94vw);
+  margin: 24px 0;
   background: #1a2027;
   border: 1px solid #2a323c;
   border-radius: 10px;
@@ -29,6 +30,11 @@ h1 {
   font-size: 1.25rem;
 }
 
+h2 {
+  margin: 26px 0 10px;
+  font-size: 1.05rem;
+}
+
 label {
   display: block;
   margin: 12px 0 4px;
@@ -37,7 +43,8 @@ label {
 }
 
 input[type="text"],
-input[type="password"] {
+input[type="password"],
+input[type="email"] {
   width: 100%;
   padding: 10px;
   border-radius: 6px;
@@ -63,12 +70,62 @@ button:hover {
   background: #2f6fd8;
 }
 
+button.secondary {
+  background: #2a323c;
+}
+
+button.secondary:hover {
+  background: #394452;
+}
+
+button.small,
+.inline button {
+  width: auto;
+  margin-top: 0;
+  padding: 5px 10px;
+  font-size: 0.85rem;
+}
+
+.inline {
+  display: inline;
+}
+
+.table,
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 10px;
+  font-size: 0.9rem;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid #2a323c;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+th {
+  color: #9aa4af;
+  font-weight: 600;
+}
+
 .error {
   color: #f87171;
 }
 
 .notice {
   color: #fbbf24;
+}
+
+.muted {
+  color: #9aa4af;
+}
+
+.small {
+  font-size: 0.8rem;
 }
 
 a {
@@ -96,4 +153,12 @@ a.oauth {
 
 a.oauth:hover {
   border-color: #3b82f6;
+}
+
+code.secret {
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: #101418;
+  word-break: break-all;
 }

@@ -1,0 +1,16 @@
+listen = "{{ OPNsense.AuthMonkey.general.listen }}"
+database = "/var/db/authmonkey/authmonkey.db"
+public_url = "{{ OPNsense.AuthMonkey.general.public_url }}"
+{% if OPNsense.AuthMonkey.general.cookie_domain %}
+cookie_domain = "{{ OPNsense.AuthMonkey.general.cookie_domain }}"
+{% endif %}
+session_ttl_secs = {{ OPNsense.AuthMonkey.general.session_ttl }}
+{% if OPNsense.AuthMonkey.general.secure_cookies == '1' %}
+secure_cookies = true
+{% else %}
+secure_cookies = false
+{% endif %}
+audit_retention_days = 90
+
+{# External login sources, policies, OAuth clients and SMTP pasted verbatim. #}
+{{ OPNsense.AuthMonkey.general.custom_config }}

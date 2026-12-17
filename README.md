@@ -33,13 +33,14 @@ collection.
 
 This repository ships the standalone `authmonkey` service — a **forward-auth
 gate** (login portal, `/api/verify`, per-app group policies, external
-Google/GitHub/OIDC login sources, and magic-link sign-in), an **OAuth 2.1 /
-OIDC authorization server** (discovery, PKCE `/authorize`, `/token`, RFC 7591
-`/register`, RFC 7662 `/introspect`, RFC 7009 `/revoke` with opaque tokens),
-and a `/account` **self-service portal** — along with the
+Google/GitHub/OIDC login sources, magic-link sign-in and email OTP codes), an
+**OAuth 2.1 / OIDC authorization server** (discovery, PKCE `/authorize`,
+`/token`, `/userinfo`, `/register`, RFC 7662 `/introspect`, RFC 7009 `/revoke`,
+EdDSA-signed JWT access and ID tokens with a JWKS), and a `/account`
+**self-service portal** (password, sessions, authorized apps, linked
+identities, TOTP 2FA and WebAuthn passkeys) — along with the
 [os-authmonkey plugin](#opnsense-plugin) in [`plugin/`](plugin/) that wraps
-the service in OPNsense GUI pages. Signed JWT/JWKS ID tokens and WebAuthn
-passkeys remain on the roadmap.
+the service in OPNsense GUI pages. SAML is out of scope by design.
 
 ## Why this shape
 
@@ -114,6 +115,8 @@ File (`--config PATH`, default `./authmonkey.toml`), overridden by
 | `secure_cookies`       | `AUTHMONKEY_SECURE_COOKIES`       | `true` if `https://`, else `false` | sets `Secure` and uses the `__Secure-am_session` cookie name |
 | `audit_retention_days` | `AUTHMONKEY_AUDIT_RETENTION_DAYS` | `90`                        | prune audit rows older than N days on login (`0` keeps forever) |
 | `magic_links`          | `AUTHMONKEY_MAGIC_LINKS`          | `false`                     | enable magic-link e-mail login (requires `[smtp]` with `mode != "none"`) |
+| `email_otp`            | `AUTHMONKEY_EMAIL_OTP`            | `false`                     | enable 6-digit e-mail code login (requires `[smtp]` with `mode != "none"`) |
+| `passkeys`             | `AUTHMONKEY_PASSKEYS`             | `false`                     | enable WebAuthn/passkey sign-in and enrollment (needs a DNS `cookie_domain`) |
 | `dynamic_registration` | `AUTHMONKEY_DYNAMIC_REGISTRATION` | `true`                      | enable RFC 7591 dynamic client registration (`/register`) |
 
 Structured sections (`[[sources]]`, `[[policies]]`, `[[clients]]`, `[smtp]`)
@@ -159,17 +162,22 @@ app1.example.com {
 - Login: double-submit CSRF token, Origin check, per-account lockout with
   exponential backoff (5 failures, 15 s doubling, 15 min cap), dummy hash
   verification for unknown users so timing does not reveal account existence.
-- Disabled users fail closed, including mid-session.
-- Pages: strict CSP (`default-src 'none'`, no JS), nosniff, DENY frames,
-  no-referrer; `no-store` on everything authenticated.
+  Argon2 overloads answer 503 without counting as failed attempts.
+- Disabled users fail closed, including mid-session; forward-auth identity
+  headers strip control characters from provider-supplied names and e-mails.
+- Pages: strict CSP (`default-src 'none'; script-src 'self'`, no inline JS),
+  nosniff, DENY frames, no-referrer; `no-store` on everything authenticated.
 - Audit table records login success/failure (with lockout and disabled-user
-  detail), OAuth logins, and logout, with automatic retention pruning on login
-  (`audit_retention_days`, default 90).
+  detail), OAuth logins, passkey/TOTP/OTP events, and logout, with automatic
+  retention pruning on login (`audit_retention_days`, default 90).
+- Redirect targets (`rd`) are validated to the cookie domain or a subdomain
+  of it; absolute URLs with userinfo or backslashes are rejected.
 
-Remaining gaps: WebAuthn/passkeys, signed JWT/JWKS ID tokens, and
-unauthenticated forgotten-password reset flows (logged-in users can change
-their password at `/account`, and admins can reset passwords via the CLI or
-the OPNsense plugin GUI).
+Remaining gaps: SAML (by design), unauthenticated forgotten-password reset
+flows (logged-in users can change their password at `/account`, and admins
+can reset passwords via the CLI or the OPNsense plugin GUI), and TOTP
+secrets are stored in the SQLite database without application-level
+encryption (protect the database file and backups accordingly).
 
 ## External login providers (Google, GitHub, any OIDC)
 
@@ -188,6 +196,10 @@ come from the environment via `client_secret_env`, never from the TOML file.
 - Mapping: linked subject first, then an existing enabled account by verified
   e-mail, then (if `auto_provision`) a fresh local user in the source's
   `default_groups` with an empty password hash (no password login possible).
+  The provider must report a verified e-mail (`email_verified`; GitHub uses
+  `/user/emails` verified entries) before matching or provisioning by
+  address — unverified claims are refused, so a provider cannot hijack a
+  local account whose address it merely claims.
   The provider callback URL is
   `{public_url}/login/oauth/<source-id>/callback`.
 - SAML is out of scope; SAML-only vendors need an OIDC-capable bridge.
@@ -219,7 +231,8 @@ for every request through Caddy.
 | dynamic client registration (RFC 7591) | yes |
 | refresh-token rotation + reuse detection | yes |
 | TOTP 2FA (authenticator apps) | yes (enroll at /account/totp, challenge after password login) |
-| passkeys/WebAuthn, email OTP codes | **not yet** (open) |
+| passkeys/WebAuthn | yes (`passkeys = true` + a DNS `cookie_domain`) |
+| email OTP codes | yes (`email_otp = true` + `[smtp]`) |
 
 ## OAuth/OIDC authorization server (the MCP story)
 
@@ -227,21 +240,31 @@ AuthMonkey is the single identity provider for everything on the box,
 including MCP servers hosted by the other plugins:
 
 - `GET /.well-known/oauth-authorization-server` (and `/openid-configuration`)
-  publishes authorization/token/registration/introspection/revocation
-  endpoints, `code_challenge_methods_supported: ["S256"]` (MCP clients refuse
-  servers without this), and supported scopes.
+  publishes authorization/token/userinfo/registration/introspection/
+  revocation endpoints and the JWKS URI,
+  `code_challenge_methods_supported: ["S256"]` (MCP clients refuse
+  servers without this), `id_token_signing_alg_values_supported: ["EdDSA"]`,
+  and supported scopes.
 - `GET/POST /authorize` shows the consent screen — "Authorize <app> on your
-  account?" — and returns a code bound to the PKCE challenge. Consent is
-  remembered per user+client until revoked.
+  account?" — and returns a code bound to the PKCE challenge (and any OIDC
+  `nonce`). Consent is remembered per user+client until revoked.
 - `POST /token` implements `authorization_code` (PKCE enforced), `refresh_token`
   (rotating, with reuse detection that revokes the whole family) and
-  `client_credentials` for confidential clients.
+  `client_credentials` for confidential clients. Access tokens are
+  EdDSA-signed JWTs; when `openid` is requested the response also carries a
+  signed `id_token` whose claims include `aud`, `nonce`, and (per scope)
+  `email`/`name`.
+- `GET /.well-known/jwks.json` publishes the Ed25519 public key for offline
+  access/ID token verification.
+- `GET/POST /userinfo` validates the Bearer access token and returns the
+  OIDC claims allowed by the granted scopes.
 - `POST /register` is RFC 7591 dynamic client registration (`gk-…` ids), which
   is how MCP clients self-register. Disable with `dynamic_registration = false`.
 - `POST /introspect` (RFC 7662) lets resource servers — your MCP servers —
   validate bearer tokens with their client credentials. Set
   `allow_introspect = true` on those clients.
-- `POST /revoke` (RFC 7009) revokes a token or its whole family.
+- `POST /revoke` (RFC 7009) revokes a token or its whole family, scoped to the
+  client that owns it.
 
 MCP server integration sketch (any language, from the MCP plugin):
 
@@ -250,10 +273,10 @@ curl -s -u mcp-files:$SECRET -d "token=$BEARER" https://auth.example.com/introsp
 # -> {"active":true,"sub":"andy","scope":"mcp","client_id":"gk-…","exp":…}
 ```
 
-Access tokens are opaque random values stored as SHA-256 digests; the
-introspection call above is the only way to validate them (no JWT/JWKS yet —
-introspection is what the MCP authorization spec expects from resource
-servers anyway).
+Every access and refresh token is also stored as a SHA-256 digest in the
+database, so `/introspect` and `/revoke` honour revocation immediately even
+though clients can verify JWT signatures offline via JWKS; tokens also die
+when the user is disabled.
 
 ## Self-service portal
 
@@ -264,8 +287,8 @@ servers anyway).
 - list and sign out sessions (individually or everywhere),
 - list authorized applications and revoke them (this deletes the consent and
   all tokens for that user+client),
-- unlink external identities (refused while the account has no local
-  password, so you cannot lock yourself out),
+- unlink external identities (refused if it would remove the last sign-in
+  method: no local password, no other linked identity, no passkey),
 - enroll TOTP two-factor at `/account/totp`,
 - enroll and remove passkeys at `/account/passkeys`.
 

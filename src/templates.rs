@@ -86,6 +86,7 @@ pub struct ConsentTpl<'a> {
     pub state: &'a str,
     pub challenge: &'a str,
     pub method: &'a str,
+    pub nonce: &'a str,
     pub resource: &'a str,
 }
 

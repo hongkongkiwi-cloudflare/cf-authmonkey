@@ -37,7 +37,8 @@ case "$1" in
         ;;
     status)
         if is_running; then
-            echo "running"        else
+            echo "running"
+        else
             echo "stopped"
         fi
         ;;
@@ -54,17 +55,29 @@ case "$1" in
         "$BIN" user list --json --config "$CONFIG" 2>/dev/null
         ;;
     useradd)
-        # $2 username, $3 comma-separated groups, $4 password file (removed after)
+        # $2 username, $3 comma-separated groups, $4 password file (removed
+        # after success), optional $5 display name ("-" means empty).
         if [ $# -lt 4 ]; then
-            echo "usage: authmonkey_ctl.sh useradd <user> <groups.csv> <password-file>"
+            echo "usage: authmonkey_ctl.sh useradd <user> <groups.csv> <password-file> [display]"
             exit 1
         fi
-        GROUP_ARGS=""
-        for g in $(echo "$3" | tr ',' ' '); do
-            GROUP_ARGS="$GROUP_ARGS --group $g"
+        USER="$2"
+        GROUPS="$3"
+        PWFILE="$4"
+        DISPLAY="${5:-}"
+        set -f
+        OLD_IFS=$IFS
+        set -- user add "$USER" --password-file "$PWFILE" --config "$CONFIG"
+        IFS=','
+        for g in $GROUPS; do
+            [ -n "$g" ] && set -- "$@" --group "$g"
         done
-        # shellcheck disable=SC2086
-        "$BIN" user add "$2" $GROUP_ARGS --password-file "$4" --config "$CONFIG" && rm -f "$4"
+        IFS=$OLD_IFS
+        set +f
+        if [ -n "$DISPLAY" ] && [ "$DISPLAY" != "-" ]; then
+            set -- "$@" --display "$DISPLAY"
+        fi
+        "$BIN" "$@" && rm -f "$PWFILE"
         ;;
     userdel)
         [ $# -ge 2 ] || { echo "usage: authmonkey_ctl.sh userdel <user>"; exit 1; }
@@ -95,7 +108,9 @@ case "$1" in
         find /var/netflow -name '*.bck' -mtime "+$NETFLOW_KEEP_DAYS" -delete 2>/dev/null
         find /tmp -maxdepth 1 -type f \( -name '*.log' -o -name 'am-*' \) -mtime "+$TMP_KEEP_DAYS" -delete 2>/dev/null
         # AuthMonkey's own snapshots: keep the newest 7.
-        ls -1t /var/db/authmonkey/backup-2*.db 2>/dev/null | tail -n +8 | xargs rm -f 2>/dev/null
+        ls -1t /var/db/authmonkey/backup-2*.db 2>/dev/null | tail -n +8 | while IFS= read -r f; do
+            rm -f "$f"
+        done
         # -maxdepth 2 also covers per-module log dirs such as /var/log/filter.
         for f in $(find /var/log /tmp -maxdepth 2 -type f -size +1024M 2>/dev/null); do
             : > "$f" 2>/dev/null && echo "truncated $f"

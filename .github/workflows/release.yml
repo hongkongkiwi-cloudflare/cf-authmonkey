@@ -38,20 +38,40 @@ jobs:
           find plugin/src -name "*.php" -print0 | xargs -0 -n1 php -l
       - name: Shell syntax checks
         run: |
-          for f in scripts/*.sh plugin/scripts/*.sh plugin/src/etc/rc.d/* plugin/src/opnsense/scripts/OPNsense/AuthMonkey/*.sh; do
+          for f in scripts/*.sh plugin/scripts/*.sh plugin/src/etc/rc.d/* plugin/src/opnsense/scripts/OPNsense/AuthMonkey/*.sh deploy/os_authmonkey deploy/haproxy_authmonkey; do
             [ -f "$f" ] || continue
             sh -n "$f"
           done
       - name: Shell scripts are executable in the git index
         run: |
           fail=0
-          for f in $(git ls-files '*.sh' 'src/etc/rc.d/*' 'src/etc/rc.syshook.d/start/*' 'plugin/src/etc/rc.d/*' 'src/usr/local/etc/rc.d/*'); do
+          for f in $(git ls-files '*.sh' 'plugin/src/etc/rc.d/*' 'plugin/src/etc/rc.syshook.d/start/*' 'src/etc/rc.d/*' 'src/usr/local/etc/rc.d/*' deploy/os_authmonkey deploy/haproxy_authmonkey); do
             if ! git ls-files -s "$f" | grep -q '^100755 '; then
               echo "not executable in git: $f" >&2
               fail=1
             fi
           done
           exit $fail
+      - name: Plugin template targets & stale names
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          root = pathlib.Path("plugin/src")
+          tdir = root / "opnsense/service/templates/OPNsense/AuthMonkey"
+          for line in (tdir / "+TARGETS").read_text().splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              src, _dest = line.split(":", 1)
+              assert (tdir / src).exists(), f"missing template source {src}"
+          stale = [str(p) for p in root.rglob("*") if "gatekeeper" in p.name.lower()]
+          assert not stale, f"stale gatekeeper files: {stale}"
+          for p in tdir.rglob("*"):
+              if p.is_file():
+                  text = p.read_text()
+                  assert "GateKeeper" not in text and "gatekeeper" not in text, f"stale reference in {p}"
+          print("template targets OK")
+          PY
       - name: XML & JSON validation
         run: |
           python3 - <<'PY'
@@ -76,6 +96,12 @@ jobs:
           git checkout --detach FETCH_HEAD
       - name: Install Rust toolchain (stable)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Formatting check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Daemon tests
         run: cargo test --locked
   build-freebsd-pkg:

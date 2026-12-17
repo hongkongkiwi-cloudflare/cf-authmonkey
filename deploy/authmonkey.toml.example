@@ -12,9 +12,17 @@ public_url = "https://auth.example.com"
 cookie_domain = "example.com"
 session_ttl_secs = 43200
 audit_retention_days = 90
+# RFC 7591 dynamic client registration (MCP clients self-register). true = on.
+#dynamic_registration = true
+# WebAuthn passkeys; needs cookie_domain to be a real DNS domain (not an IP).
+#passkeys = true
+# TOTP-style 2FA is always available at /account/totp. Email 6-digit sign-in
+# codes need a working [smtp] below; magic links use the same relay.
+#email_otp = true
 
 # ---- External login providers (like Authentik "sources") ------------------
-# Secrets are read from the environment (see deploy/README.md for rc.conf.d).
+# Secrets are read from the environment, exported by the rc script from
+# /etc/rc.conf.d/authmonkey_secrets (0600, root-owned).
 #
 #[[sources]]
 #id = "google"

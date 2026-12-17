@@ -66,8 +66,23 @@ fn values_flag(args: &[String], name: &str) -> Vec<String> {
     out
 }
 
-fn positional(args: &[String]) -> Option<&String> {
-    args.first().filter(|a| !a.starts_with("--"))
+fn positionals(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a.starts_with("--") {
+            i += if value_flags.contains(&a.as_str()) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    out
 }
 
 fn config_from(args: &[String]) -> Result<Config> {
@@ -139,15 +154,15 @@ fn cmd_serve(args: &[String]) -> Result<i32> {
 }
 
 fn cmd_backup(args: &[String]) -> Result<i32> {
-    let Some(dest) = positional(args) else {
+    let Some(dest) = positionals(args, &["--config"]).into_iter().next() else {
         bail!("usage: authmonkey backup <DEST.db> [--config PATH]");
     };
-    if Path::new(dest).exists() {
+    if Path::new(&dest).exists() {
         bail!("refusing to overwrite existing file: {dest}");
     }
     let cfg = config_from(args)?;
     let store = Store::open(&cfg.database)?;
-    store.backup_to(Path::new(dest))?;
+    store.backup_to(Path::new(&dest))?;
     println!("backup written to {dest}");
     Ok(0)
 }
@@ -175,8 +190,8 @@ fn cmd_user(args: &[String]) -> Result<i32> {
 }
 
 fn user_enable(args: &[String]) -> Result<i32> {
-    let mut rest = args.iter().filter(|a| !a.starts_with("--"));
-    let (Some(username), Some(state)) = (rest.next(), rest.next()) else {
+    let pos = positionals(args, &["--config"]);
+    let (Some(username), Some(state)) = (pos.first(), pos.get(1)) else {
         bail!("usage: authmonkey user enable <USERNAME> on|off [--config PATH]");
     };
     let username = normalize_username(username)?;
@@ -199,12 +214,25 @@ fn user_enable(args: &[String]) -> Result<i32> {
 }
 
 fn user_add(args: &[String]) -> Result<i32> {
-    let Some(raw) = positional(args) else {
+    let value_flags = [
+        "--config",
+        "--group",
+        "--display",
+        "--email",
+        "--password-file",
+    ];
+    let Some(raw) = positionals(args, &value_flags).into_iter().next() else {
         bail!(
             "usage: authmonkey user add <USERNAME> [--group NAME]... [--display NAME] [--email ADDR] [--config PATH]"
         );
     };
-    let username = normalize_username(raw)?;
+    let username = normalize_username(&raw)?;
+    let groups = values_flag(args, "--group");
+    for group in &groups {
+        if !crate::config::valid_group_name(group) {
+            bail!("group name must be 1-64 chars of [A-Za-z0-9_-]: {group:?}");
+        }
+    }
     let cfg = config_from(args)?;
     let password = read_password("password", flag(args, "--password-file").as_deref())?;
     let hash = crypto::hash_password(password.as_bytes()).context("hash password")?;
@@ -219,7 +247,7 @@ fn user_add(args: &[String]) -> Result<i32> {
         Err(StoreError::UsernameTaken) => bail!("user {username} already exists"),
         Err(e) => return Err(e.into()),
     }
-    for group in values_flag(args, "--group") {
+    for group in groups {
         store.add_group(&username, &group)?;
     }
     println!("created user {username}");
@@ -227,10 +255,13 @@ fn user_add(args: &[String]) -> Result<i32> {
 }
 
 fn user_passwd(args: &[String]) -> Result<i32> {
-    let Some(raw) = positional(args) else {
+    let Some(raw) = positionals(args, &["--config", "--password-file"])
+        .into_iter()
+        .next()
+    else {
         bail!("usage: authmonkey user passwd <USERNAME> [--config PATH]");
     };
-    let username = normalize_username(raw)?;
+    let username = normalize_username(&raw)?;
     let cfg = config_from(args)?;
     let password = read_password("new password", flag(args, "--password-file").as_deref())?;
     let hash = crypto::hash_password(password.as_bytes()).context("hash password")?;
@@ -243,13 +274,13 @@ fn user_passwd(args: &[String]) -> Result<i32> {
 }
 
 fn user_rm(args: &[String]) -> Result<i32> {
-    let Some(raw) = positional(args) else {
+    let Some(raw) = positionals(args, &["--config"]).into_iter().next() else {
         bail!("usage: authmonkey user rm <USERNAME> --yes [--config PATH]");
     };
     if !args.iter().any(|a| a == "--yes") {
         bail!("refusing to delete a user without --yes");
     }
-    let username = normalize_username(raw)?;
+    let username = normalize_username(&raw)?;
     let cfg = config_from(args)?;
     let store = Store::open(&cfg.database)?;
     if !store.delete_user(&username)? {

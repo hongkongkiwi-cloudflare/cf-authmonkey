@@ -161,17 +161,24 @@ pub async fn password_post(
         ));
     }
     let current = f.current.unwrap_or_default();
-    if !matches!(
-        crate::web::verify_bounded(&app, current, &local.password_hash).await,
-        crate::web::Verify::Pass
-    ) {
-        app.store
-            .audit("password_change_denied", &user.username, "", "")?;
-        return Ok(message_page(
-            StatusCode::FORBIDDEN,
-            "Password",
-            "Current password is incorrect.".into(),
-        ));
+    match crate::web::verify_bounded(&app, current, &local.password_hash).await {
+        crate::web::Verify::Pass => {}
+        crate::web::Verify::Busy => {
+            return Ok(message_page(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Password",
+                "The server is busy right now. Wait a moment and try again.".into(),
+            ));
+        }
+        crate::web::Verify::Fail => {
+            app.store
+                .audit("password_change_denied", &user.username, "", "")?;
+            return Ok(message_page(
+                StatusCode::FORBIDDEN,
+                "Password",
+                "Current password is incorrect.".into(),
+            ));
+        }
     }
     let new = f.new.unwrap_or_default();
     if new.len() < 8 || new.len() > 1024 {
@@ -310,14 +317,23 @@ pub async fn unlink_post(
             "Account not found.".into(),
         ));
     };
-    if local.password_hash.is_empty() && user.groups.is_empty() {
-        return Ok(message_page(
-            StatusCode::FORBIDDEN,
-            "Identities",
-            "Set a local password first, or you could lock yourself out.".into(),
-        ));
+    let source = f.source.filter(|s| !s.is_empty());
+    if local.password_hash.is_empty() {
+        let links = app.store.list_links(user.id)?;
+        let remaining_links = links
+            .iter()
+            .filter(|(s, _)| source.as_deref() != Some(s.as_str()))
+            .count();
+        let passkeys = app.store.list_webauthn_credentials(user.id)?;
+        if remaining_links == 0 && passkeys.is_empty() {
+            return Ok(message_page(
+                StatusCode::FORBIDDEN,
+                "Identities",
+                "Set a local password first, or you could lock yourself out.".into(),
+            ));
+        }
     }
-    if let Some(source) = f.source.filter(|s| !s.is_empty()) {
+    if let Some(source) = source {
         app.store.unlink_identity(user.id, &source)?;
         app.store
             .audit("identity_unlinked", &user.username, "", &source)?;

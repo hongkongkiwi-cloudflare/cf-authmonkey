@@ -141,13 +141,13 @@ async fn login_and_forward_auth_flow() {
     assert!(body_contains_rd_marker(&csrf)); // hex token, no surprises
 
     // CSRF mismatch is rejected outright.
-    let form = format!("username=alice&password=x&csrf=deadbeef&rd=/");
+    let form = "username=alice&password=x&csrf=deadbeef&rd=/";
     let resp = send(
         &router,
         "POST",
         "/login",
         &login_headers(&csrf_cookie),
-        &form,
+        form,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -390,9 +390,9 @@ fn totp_rfc6238_vector() {
     let secret = crypto::base32(b"12345678901234567890");
     assert_eq!(secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
     assert_eq!(crypto::totp_at(&secret, 1), Some("287082".into()));
-    assert_eq!(crypto::totp_verify(&secret, "287082", 59), true);
-    assert_eq!(crypto::totp_verify(&secret, "287082", 59 + 61), false); // outside skew
-    assert_eq!(crypto::totp_verify(&secret, "abcdef", 59), false);
+    assert!(crypto::totp_verify(&secret, "287082", 59));
+    assert!(!crypto::totp_verify(&secret, "287082", 59 + 61)); // outside skew
+    assert!(!crypto::totp_verify(&secret, "abcdef", 59));
 }
 
 #[tokio::test]
@@ -576,8 +576,42 @@ fn safe_rd_redirect_targets() {
         web::safe_rd("https://app.example.com/x\r\nEvil: 1", dom),
         "/"
     );
+    assert_eq!(web::safe_rd("https://evil\\@app.example.com/", dom), "/");
+    assert_eq!(
+        web::safe_rd("https://evil.com\\@app.example.com/", dom),
+        "/"
+    );
+    assert_eq!(
+        web::safe_rd("https://app.example.com\\@evil.com/", dom),
+        "/"
+    );
     assert_eq!(web::safe_rd("https://app.example.com/", None), "/");
     assert_eq!(web::safe_rd("javascript:alert(1)", dom), "/");
+    assert_eq!(web::safe_rd("https://[2001:db8::1]/", dom), "/");
+    assert_eq!(
+        web::safe_rd("https://[2001:db8::1]/p", Some("[2001:db8::1]")),
+        "https://[2001:db8::1]/p"
+    );
+}
+
+#[test]
+fn config_validation_allows_ip_domains_and_checks_policy_hosts() {
+    let mut cfg = Config {
+        cookie_domain: Some("192.168.30.1".into()),
+        ..Config::default()
+    };
+    assert!(cfg.validate().is_ok());
+    cfg.policies = vec![authmonkey::config::Policy {
+        host: "App.Example.com".into(),
+        groups: vec!["staff".into()],
+    }];
+    assert!(cfg.validate().is_ok());
+    assert!(cfg.policy_for("app.example.com:443").is_some());
+    cfg.policies[0].groups = vec!["bad group".into()];
+    assert!(cfg.validate().is_err());
+    cfg.cookie_domain = Some("singlelabel".into());
+    cfg.policies.clear();
+    assert!(cfg.validate().is_err());
 }
 
 #[tokio::test]
@@ -700,7 +734,7 @@ async fn mock_idp() -> String {
             } else if path.starts_with("/token") {
                 "{\"access_token\":\"at-1\",\"token_type\":\"Bearer\"}".to_string()
             } else if path.starts_with("/userinfo") {
-                "{\"sub\":\"sub-42\",\"email\":\"carol@example.com\",\"name\":\"Carol Idp\"}"
+                "{\"sub\":\"sub-42\",\"email\":\"carol@example.com\",\"email_verified\":true,\"name\":\"Carol Idp\"}"
                     .to_string()
             } else {
                 "{}".to_string()
@@ -1532,4 +1566,442 @@ async fn admin_console_gate_groups_and_clients() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+fn pkce_pair() -> (String, String) {
+    let verifier = "a".repeat(64);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+    (verifier, challenge)
+}
+
+#[tokio::test]
+async fn oidc_id_token_and_userinfo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.clients = vec![authmonkey::config::OAuthClient {
+        id: "web".into(),
+        name: "Web App".into(),
+        secret_env: None,
+        redirect_uris: vec!["https://app.example.com/cb".into()],
+        scopes: Some(vec![
+            "openid".into(),
+            "email".into(),
+            "profile".into(),
+            "mcp".into(),
+        ]),
+        allow_client_credentials: Some(false),
+        allow_introspect: Some(false),
+    }];
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice Example", "alice@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    let token = crypto::random_token().unwrap();
+    let token_hash = crypto::token_hash(&token);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(alice.id, &token_hash, authmonkey::now(), 3600)
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&token));
+
+    let (verifier, challenge) = pkce_pair();
+    let redirect = "https://app.example.com%2Fcb";
+    let authz = format!(
+        "/authorize?client_id=web&redirect_uri={redirect}&response_type=code&scope=openid%20email%20profile&state=st9&nonce=nonce-9&code_challenge={challenge}&code_challenge_method=S256"
+    );
+    let resp = send(&router, "GET", &authz, &[("cookie", cookie.as_str())], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let consent = body_string(resp).await;
+    assert!(
+        consent.contains("name=\"nonce\" value=\"nonce-9\""),
+        "{consent}"
+    );
+    let csrf = hidden_csrf(&consent);
+
+    let form = format!(
+        "csrf={csrf}&client_id=web&redirect_uri={redirect}&scope=openid%20email%20profile&state=st9&code_challenge={challenge}&code_challenge_method=S256&nonce=nonce-9&decision=allow"
+    );
+    let resp = send(
+        &router,
+        "POST",
+        "/authorize",
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let loc = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let code = loc
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let form = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri={redirect}&client_id=web&code_verifier={verifier}"
+    );
+    let resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    let tok: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let access = tok["access_token"].as_str().unwrap().to_string();
+    let id_token = tok["id_token"].as_str().expect("id_token issued");
+    let seed = store.kv_get("jwt_ed25519_seed").unwrap().unwrap();
+    let claims = crypto::jwt_verify(&seed, id_token).expect("id_token signature");
+    assert_eq!(claims["sub"], "alice");
+    assert_eq!(claims["aud"], "web");
+    assert_eq!(claims["nonce"], "nonce-9");
+    assert_eq!(claims["email"], "alice@example.com");
+    assert_eq!(claims["name"], "Alice Example");
+
+    // Discovery advertises the OIDC endpoints and EdDSA signing.
+    let meta =
+        body_string(send(&router, "GET", "/.well-known/openid-configuration", &[], "").await).await;
+    assert!(meta.contains("userinfo_endpoint"), "meta={meta}");
+    assert!(meta.contains("id_token_signing_alg_values_supported"));
+
+    // /userinfo accepts the bearer access token.
+    let bearer = format!("Bearer {access}");
+    let resp = send(
+        &router,
+        "GET",
+        "/userinfo",
+        &[("authorization", bearer.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let info: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(info["sub"], "alice");
+    assert_eq!(info["email"], "alice@example.com");
+    assert_eq!(info["name"], "Alice Example");
+
+    let resp = send(&router, "GET", "/userinfo", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn authorize_rejects_scope_beyond_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.clients = vec![authmonkey::config::OAuthClient {
+        id: "web".into(),
+        name: "Web App".into(),
+        secret_env: None,
+        redirect_uris: vec!["https://app.example.com/cb".into()],
+        scopes: Some(vec!["mcp".into()]),
+        allow_client_credentials: Some(false),
+        allow_introspect: Some(false),
+    }];
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+    let token = crypto::random_token().unwrap();
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(
+            alice.id,
+            &crypto::token_hash(&token),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&token));
+    let (_verifier, challenge) = pkce_pair();
+    let url = format!(
+        "/authorize?client_id=web&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&response_type=code&scope=openid%20mcp&code_challenge={challenge}&code_challenge_method=S256"
+    );
+    let resp = send(&router, "GET", &url, &[("cookie", cookie.as_str())], "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let url = url.replace("openid%20mcp", "mcp");
+    let resp = send(&router, "GET", &url, &[("cookie", cookie.as_str())], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn dynamic_registration_rejects_fake_loopback() {
+    let (router, _store, _dir) = setup();
+    for uri in [
+        "http://localhost.evil.com/cb",
+        "http://127.0.0.1.evil.com/cb",
+    ] {
+        let body = format!(r#"{{"redirect_uris":["{uri}"],"client_name":"Evil"}}"#);
+        let resp = send(
+            &router,
+            "POST",
+            "/register",
+            &[("content-type", "application/json")],
+            &body,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+    }
+    let resp = send(
+        &router,
+        "POST",
+        "/register",
+        &[("content-type", "application/json")],
+        r#"{"redirect_uris":["http://localhost:9911/cb"],"client_name":"Local App"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &router,
+        "POST",
+        "/register",
+        &[("content-type", "application/json")],
+        r#"{"redirect_uris":["https://app.example.com/cb"],"scope":"not-a-scope"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn hash_overload_answers_503_without_counting_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    let app = web::build_app(cfg, Arc::clone(&store)).unwrap();
+    let permits = app.hash_permits.clone();
+    let mut held = Vec::new();
+    while let Ok(p) = permits.clone().try_acquire_owned() {
+        held.push(p);
+    }
+    let router = web::router(app);
+
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let form = format!("username=alice&password=correct%20horse%20battery&csrf={csrf}&rd=/");
+    let resp = send(
+        &router,
+        "POST",
+        "/login",
+        &login_headers(&csrf_cookie),
+        &form,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        store
+            .throttle_check("alice", authmonkey::now())
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.latest_audit("login_failed").unwrap().is_none());
+    drop(held);
+}
+
+#[tokio::test]
+async fn unlink_refuses_to_leave_no_sign_in_method() {
+    let (router, store, _dir) = setup();
+    let user_id = store
+        .create_oauth_user("oauthuser", "OAuth User", "oauth@example.com")
+        .unwrap();
+    store
+        .link_identity("idp", "sub-1", user_id, "oauth@example.com")
+        .unwrap();
+    let token = crypto::random_token().unwrap();
+    store
+        .create_session(
+            user_id,
+            &crypto::token_hash(&token),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&token));
+    let resp = send(
+        &router,
+        "GET",
+        "/account",
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let headers = [
+        ("cookie", cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let resp = send(
+        &router,
+        "POST",
+        "/account/identities/unlink",
+        &headers,
+        &format!("source=idp&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(store.list_links(user_id).unwrap().len(), 1);
+
+    // With a second identity, removing one is allowed.
+    store
+        .link_identity("other", "sub-2", user_id, "other@example.com")
+        .unwrap();
+    let resp = send(
+        &router,
+        "POST",
+        "/account/identities/unlink",
+        &headers,
+        &format!("source=idp&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let links = store.list_links(user_id).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].0, "other");
+}
+
+#[test]
+fn unverified_upstream_email_is_not_linked_or_provisioned() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let store = Store::open(&cfg.database).unwrap();
+    let src = authmonkey::config::OAuthSource {
+        id: "idp".into(),
+        label: "IdP".into(),
+        kind: "oidc".into(),
+        discovery_url: Some("https://idp.example.com".into()),
+        client_id: "cid".into(),
+        client_secret_env: "UNUSED_ENV".into(),
+        scopes: None,
+        auto_provision: Some(true),
+        default_groups: Some(vec!["users".into()]),
+    };
+    let unverified = authmonkey::oauth::UpstreamIdentity {
+        subject: "s1".into(),
+        email: Some("victim@example.com".into()),
+        email_verified: false,
+        name: "Victim".into(),
+    };
+    assert!(matches!(
+        authmonkey::oauth::map_identity(&store, &src, &unverified).unwrap(),
+        authmonkey::oauth::Mapped::Denied(_)
+    ));
+    assert!(store.list_users().unwrap().is_empty());
+
+    let verified = authmonkey::oauth::UpstreamIdentity {
+        email_verified: true,
+        ..unverified
+    };
+    assert!(matches!(
+        authmonkey::oauth::map_identity(&store, &src, &verified).unwrap(),
+        authmonkey::oauth::Mapped::User { .. }
+    ));
+    let users = store.list_users().unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].email, "victim@example.com");
+    assert_eq!(users[0].groups, vec!["users".to_string()]);
+}
+
+#[tokio::test]
+async fn passkey_scripts_are_same_origin_and_csp_allows_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.public_url = "http://login.example.com:7272".into();
+    cfg.cookie_domain = Some("example.com".into());
+    cfg.passkeys = Some(true);
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    let resp = send(&router, "GET", "/login", &[], "").await;
+    let csp = resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("script-src 'self'"), "csp={csp}");
+    assert!(csp.contains("connect-src 'self'"), "csp={csp}");
+
+    let resp = send(&router, "GET", "/passkey-login.js", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/javascript; charset=utf-8"
+    );
+    assert!(body_string(resp).await.contains("am-login"));
+    let resp = send(&router, "GET", "/passkeys.js", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("am-register"));
+
+    let resp = send(&router, "GET", "/login/passkey?rd=%2F", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("src=\"/passkey-login.js\""));
+    assert!(!page.contains("<script>"));
+}
+
+#[tokio::test]
+async fn revoke_is_scoped_to_the_owning_client() {
+    let (_router, store, _dir) = setup();
+    for id in ["client-a", "client-b"] {
+        store
+            .upsert_client(&authmonkey::store::Client {
+                id: id.into(),
+                name: id.into(),
+                secret_hash: String::new(),
+                redirect_uris: Vec::new(),
+                scopes: vec!["mcp".into()],
+                allow_client_credentials: false,
+                allow_introspect: false,
+                source: "config".into(),
+            })
+            .unwrap();
+    }
+    let now = authmonkey::now();
+    store
+        .put_access_token("token-hash", None, "client-a", "mcp", "", now, 3600)
+        .unwrap();
+    store
+        .revoke_token_for_client("token-hash", "client-b")
+        .unwrap();
+    assert!(
+        store
+            .find_access_token("token-hash", now)
+            .unwrap()
+            .is_some()
+    );
+    store
+        .revoke_token_for_client("token-hash", "client-a")
+        .unwrap();
+    assert!(
+        store
+            .find_access_token("token-hash", now)
+            .unwrap()
+            .is_none()
+    );
 }
