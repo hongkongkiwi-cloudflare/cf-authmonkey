@@ -1,6 +1,30 @@
-# authmonkey
+<div align="center">
 
-[![CI](https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/actions/workflows/release.yml)
+# AuthMonkey Identity Provider (`authmonkey` / `os-authmonkey`)
+
+**Self-hosted Rust identity provider with its own user database: forward-auth SSO, OAuth 2.1/OIDC server for MCP, self-service portal, and an OPNsense plugin.**
+
+<p>
+  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/actions/workflows/release.yml"><img src="https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/actions/workflows/release.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/releases/latest"><img src="https://img.shields.io/github/v/release/hongkongkiwi-opnsense/opnsense-os-authmonkey?label=release" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSD--2--Clause-blue.svg" alt="License: BSD-2-Clause" /></a>
+  <img src="https://img.shields.io/badge/OPNsense-24%20%2F%2025%20%2F%2026-D94F00.svg" alt="OPNsense 24 / 25 / 26" />
+  <img src="https://img.shields.io/badge/FreeBSD-14%20amd64-AB2B28.svg" alt="FreeBSD 14 amd64" />
+</p>
+
+<p>
+  <a href="#why-this-shape">Why this shape</a> ·
+  <a href="#quickstart-local">Quickstart</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#forward-auth-contract">Forward Auth</a> ·
+  <a href="#oauthoidc-authorization-server-the-mcp-story">OAuth/OIDC</a> ·
+  <a href="#opnsense-plugin">Plugin</a> ·
+  <a href="#tests-and-checks">Tests</a>
+</p>
+
+</div>
+
+---
 
 A small self-hosted identity provider in Rust, with its own user database,
 designed to sit in front of everything on an OPNsense box. Part of the
@@ -321,26 +345,44 @@ producing a `pkg create` package.
 
 ### Distribution and current install status
 
-The tagged `v0.4.2` release publishes `os-authmonkey-0.4.2.pkg`, and the
-plugin is listed in the unified
+The tagged [`v0.4.2` release](https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/releases/tag/v0.4.2)
+publishes `os-authmonkey-0.4.2.pkg`, and the plugin is listed in the unified
 [`hongkongkiwi-opnsense/opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages)
-catalog manifest. Bootstrap the repo on OPNsense with:
+catalog manifest.
+
+Install the release package directly on OPNsense:
+
+```sh
+pkg add -f os-authmonkey-0.4.2.pkg
+```
+
+Or bootstrap the catalog repository once the catalog has rebuilt with this release:
 
 ```sh
 fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-opnsense/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
 ```
 
-and install `os-authmonkey` from **System → Firmware → Plugins** (or
+Then install `os-authmonkey` from **System → Firmware → Plugins** (or
 `pkg install os-authmonkey`).
 
 To build from source on FreeBSD/OPNsense:
 
 - **Build the binary**: run [`scripts/build-freebsd.sh`](scripts/build-freebsd.sh)
-  on FreeBSD 14+ / OPNsense (`pkg install rust`).
+  on FreeBSD 14+ / OPNsense with a current stable Rust toolchain (`rustup` recommended; edition 2024).
 - **Build or stage the plugin package**: run
   `AUTHMONKEY_BIN=../target/release/authmonkey sh scripts/build-pkg.sh` inside
   `plugin/` — see [`plugin/README.md`](plugin/README.md).
 - **Manual service deploy (without plugin)**: follow
   [`deploy/README.md`](deploy/README.md).
 
-Licensing: [BSD-2-Clause](LICENSE), to match the upstream plugins repo rules.
+## Related OPNsense Plugins
+
+Part of the [`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) OPNsense plugin collection:
+
+- **[`opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages)** — Unified signed FreeBSD/OPNsense `pkg` repository.
+- **[`os-anisette-v3-server`](https://github.com/hongkongkiwi-opnsense/opnsense-os-anisette-v3-server)** — Self-hosted Anisette v3 server for SideStore, LiveContainer and AltServer.
+- **[`os-turn`](https://github.com/hongkongkiwi-opnsense/opnsense-os-turn)** — Authenticated STUN/TURN server for WebRTC signalling.
+
+## License
+
+BSD-2-Clause — see [LICENSE](LICENSE).

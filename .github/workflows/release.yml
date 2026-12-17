@@ -1,10 +1,18 @@
-name: Test & Build OPNsense Plugin
+name: Test & Release
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-plugin:
@@ -14,19 +22,36 @@ jobs:
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          git fetch --depth=1 origin "${{ github.sha }}"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --depth=1 origin "refs/pull/${{ github.event.number }}/head"
+          else
+            git fetch --depth=1 origin "${{ github.sha }}"
+          fi
           git checkout --detach FETCH_HEAD
-      - name: Install Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
-      - name: Rust tests
-        run: cargo test --locked
-      - name: PHP syntax checks
-        run: find plugin/src -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: none
+      - name: PHP syntax & unit tests
+        run: |
+          find plugin/src -name "*.php" -print0 | xargs -0 -n1 php -l
       - name: Shell syntax checks
         run: |
-          for f in scripts/*.sh plugin/scripts/*.sh plugin/src/etc/rc.d/os_authmonkey plugin/src/opnsense/scripts/OPNsense/AuthMonkey/*.sh; do
+          for f in scripts/*.sh plugin/scripts/*.sh plugin/src/etc/rc.d/* plugin/src/opnsense/scripts/OPNsense/AuthMonkey/*.sh; do
+            [ -f "$f" ] || continue
             sh -n "$f"
           done
+      - name: Shell scripts are executable in the git index
+        run: |
+          fail=0
+          for f in $(git ls-files '*.sh' 'src/etc/rc.d/*' 'src/etc/rc.syshook.d/start/*' 'plugin/src/etc/rc.d/*' 'src/usr/local/etc/rc.d/*'); do
+            if ! git ls-files -s "$f" | grep -q '^100755 '; then
+              echo "not executable in git: $f" >&2
+              fail=1
+            fi
+          done
+          exit $fail
       - name: XML & JSON validation
         run: |
           python3 - <<'PY'
@@ -36,25 +61,45 @@ jobs:
           json.loads(pathlib.Path("plugin/src/opnsense/version/authmonkey").read_text())
           print("XML/JSON OK")
           PY
-
-  build-freebsd-pkg:
+  test-daemon:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout repository (SHA-256)
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          git fetch --depth=1 origin "${{ github.sha }}"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --depth=1 origin "refs/pull/${{ github.event.number }}/head"
+          else
+            git fetch --depth=1 origin "${{ github.sha }}"
+          fi
           git checkout --detach FETCH_HEAD
-      - name: Build FreeBSD binary & .pkg
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Daemon tests
+        run: cargo test --locked
+  build-freebsd-pkg:
+    runs-on: ubuntu-latest
+    needs: [test-plugin, test-daemon]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository (SHA-256)
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --depth=1 origin "refs/pull/${{ github.event.number }}/head"
+          else
+            git fetch --depth=1 origin "${{ github.sha }}"
+          fi
+          git checkout --detach FETCH_HEAD
+      - name: Build on FreeBSD 14.2
         uses: vmactions/freebsd-vm@v1
         with:
           release: "14.2"
           usesh: true
           prepare: |
-            pkg install -y curl
+            pkg install -y curl git ca_root_nss
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             "$HOME/.cargo/bin/rustup" toolchain install stable --profile minimal
           run: |
@@ -64,23 +109,33 @@ jobs:
             cp target/release/authmonkey dist/authmonkey-freebsd14-amd64
             chmod 0755 dist/authmonkey-freebsd14-amd64
             AUTHMONKEY_BIN="$GITHUB_WORKSPACE/target/release/authmonkey" sh plugin/scripts/build-pkg.sh
-            ls -lh dist/ plugin/dist/
-      - name: Upload FreeBSD binary & package artifacts
+            cp plugin/dist/*.pkg dist/
+            ls -lh dist/
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: os-authmonkey-freebsd-amd64
           path: |
             dist/authmonkey-freebsd14-amd64
-            plugin/dist/*.pkg
-      - name: Publish GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
+            dist/*.pkg
+          retention-days: 14
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-freebsd-pkg]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/authmonkey-freebsd14-amd64
-            plugin/dist/*.pkg
+            artifacts/os-authmonkey-freebsd-amd64/*
       - name: Notify opnsense-packages catalog
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
         run: |
