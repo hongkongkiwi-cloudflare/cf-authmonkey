@@ -4,16 +4,38 @@
 use std::sync::Arc;
 
 use axum::Form;
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use serde::Deserialize;
 
 use crate::selfservice;
 use crate::store::StoreError;
-use crate::templates::{AdminAuditView, AdminClientView, AdminTpl, AdminUserView};
+use crate::templates::{
+    AdminAuditView, AdminClientView, AdminSessionView, AdminTpl, AdminUserAppView, AdminUserTpl,
+    AdminUserView,
+};
 use crate::web::{App, AppError, hash_bounded, message_page, page};
+
+/// Admin forms can pass a return path, but only within the admin console.
+fn safe_next(next: Option<&str>, fallback: &str) -> String {
+    if let Some(n) = next.filter(|n| {
+        n.len() <= 300
+            && n.starts_with("/admin")
+            && !n.starts_with("//")
+            && !n.contains('\\')
+            && !n.bytes().any(|b| b < 0x20 || b == 0x7f)
+    }) {
+        n.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn admin_redirect(next: Option<&str>, fallback: &str) -> Response {
+    Redirect::to(&safe_next(next, fallback)).into_response()
+}
 
 async fn require_admin(
     app: &Arc<App>,
@@ -57,14 +79,61 @@ fn clean_username(raw: &str) -> Option<String> {
     crate::config::valid_username(&username).then_some(username)
 }
 
-/// GET /admin — users, recent audit events, OAuth clients.
-pub async fn admin_page(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Response, AppError> {
+#[derive(Deserialize, Default)]
+pub struct AdminQuery {
+    pub q: Option<String>,
+    pub status: Option<String>,
+    pub mfa: Option<String>,
+    pub aq: Option<String>,
+}
+
+/// GET /admin — user directory (searchable/filterable), audit, OAuth clients.
+pub async fn admin_page(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Query(params): Query<AdminQuery>,
+) -> Result<Response, AppError> {
     let (user, token_hash) = match require_admin(&app, &jar).await {
         Ok(v) => v,
         Err(resp) => return Ok(resp),
     };
     let csrf = app.store.session_csrf(&token_hash)?;
-    let users = app.store.list_users()?;
+    let all_users = app.store.list_users()?;
+    let total_users = all_users.len();
+    let enabled_users = all_users.iter().filter(|u| u.enabled).count();
+    let mfa_users = all_users.iter().filter(|u| u.mfa_enabled).count();
+
+    let q = params.q.unwrap_or_default().trim().to_string();
+    let q_lower = q.to_lowercase();
+    let status_filter = params
+        .status
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mfa_filter = params.mfa.unwrap_or_default().trim().to_ascii_lowercase();
+    let users: Vec<&crate::store::UserRow> = all_users
+        .iter()
+        .filter(|u| {
+            let matches_q = q_lower.is_empty()
+                || u.username.to_lowercase().contains(&q_lower)
+                || u.display_name.to_lowercase().contains(&q_lower)
+                || u.email.to_lowercase().contains(&q_lower)
+                || u.groups.iter().any(|g| g.to_lowercase().contains(&q_lower));
+            let matches_status = match status_filter.as_str() {
+                "enabled" => u.enabled,
+                "disabled" => !u.enabled,
+                _ => true,
+            };
+            let matches_mfa = match mfa_filter.as_str() {
+                "yes" => u.mfa_enabled,
+                "no" => !u.mfa_enabled,
+                "totp" => u.totp_enabled,
+                _ => true,
+            };
+            matches_q && matches_status && matches_mfa
+        })
+        .collect();
+    let shown_users = users.len();
     let user_views: Vec<AdminUserView> = users
         .iter()
         .map(|u| AdminUserView {
@@ -73,12 +142,24 @@ pub async fn admin_page(State(app): State<Arc<App>>, jar: CookieJar) -> Result<R
             email: &u.email,
             enabled: u.enabled,
             totp_enabled: u.totp_enabled,
+            mfa_enabled: u.mfa_enabled,
             groups: &u.groups,
         })
         .collect();
-    let audit = app.store.list_audit(150)?;
+
+    let aq = params.aq.unwrap_or_default().trim().to_string();
+    let aq_lower = aq.to_lowercase();
+    let audit = app.store.list_audit(300)?;
     let audit_views: Vec<AdminAuditView> = audit
         .iter()
+        .filter(|(_, _, event, username, source, detail)| {
+            aq_lower.is_empty()
+                || event.to_lowercase().contains(&aq_lower)
+                || username.to_lowercase().contains(&aq_lower)
+                || source.to_lowercase().contains(&aq_lower)
+                || detail.to_lowercase().contains(&aq_lower)
+        })
+        .take(150)
         .map(|(id, ts, event, username, source, detail)| AdminAuditView {
             id: *id,
             ts: crate::selfservice::fmt_age(crate::now(), *ts),
@@ -88,7 +169,9 @@ pub async fn admin_page(State(app): State<Arc<App>>, jar: CookieJar) -> Result<R
             detail,
         })
         .collect();
+
     let clients = app.store.list_clients()?;
+    let client_count = clients.len();
     let client_joins: Vec<(String, String)> = clients
         .iter()
         .map(|c| (c.redirect_uris.join(" "), c.scopes.join(" ")))
@@ -106,12 +189,118 @@ pub async fn admin_page(State(app): State<Arc<App>>, jar: CookieJar) -> Result<R
             allow_client_credentials: c.allow_client_credentials,
         })
         .collect();
+    let active_sessions = app.store.count_active_sessions(crate::now())?;
     page(
         AdminTpl {
             username: &user.username,
             users: &user_views,
             audit: &audit_views,
             clients: &client_views,
+            csrf: &csrf,
+            q: &q,
+            status_filter: &status_filter,
+            mfa_filter: &mfa_filter,
+            aq: &aq,
+            total_users,
+            enabled_users,
+            mfa_users,
+            shown_users,
+            active_sessions,
+            client_count,
+        },
+        StatusCode::OK,
+    )
+}
+
+/// GET /admin/users/{username} — full user detail, credentials, sessions, apps, audit.
+pub async fn admin_user_page(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Path(raw): Path<String>,
+) -> Result<Response, AppError> {
+    let (admin, token_hash) = match require_admin(&app, &jar).await {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(username) = clean_username(&raw) else {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Admin",
+            "No such user.".into(),
+        ));
+    };
+    let Some(target) = app.store.find_user(&username)? else {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Admin",
+            "No such user.".into(),
+        ));
+    };
+    let csrf = app.store.session_csrf(&token_hash)?;
+    let now = crate::now();
+    let groups = app.store.list_groups_for_username(&target.username)?;
+    let sessions: Vec<AdminSessionView> = app
+        .store
+        .list_user_sessions(target.id)?
+        .into_iter()
+        .map(|(sid, _created, seen, _exp)| AdminSessionView {
+            sid,
+            seen: format!("last used {}", crate::selfservice::fmt_age(now, seen)),
+        })
+        .collect();
+    let apps: Vec<AdminUserAppView> = app
+        .store
+        .list_consents(target.id)?
+        .into_iter()
+        .map(|(client_id, name, scopes)| AdminUserAppView {
+            client_id,
+            name,
+            scopes: scopes.replace(',', ", "),
+        })
+        .collect();
+    let passkeys = app.store.list_webauthn_credentials(target.id)?;
+    let links = app.store.list_links(target.id)?;
+    let recovery_remaining = app.store.count_unused_recovery_codes(target.id)?;
+    let created_at = app
+        .store
+        .list_users()?
+        .into_iter()
+        .find(|u| u.username == target.username)
+        .map(|u| u.created_at)
+        .unwrap_or(0);
+    let created = if created_at > 0 {
+        format!("{} ago", crate::selfservice::fmt_age(now, created_at))
+    } else {
+        "unknown".into()
+    };
+    let audit = app.store.list_user_audit(&target.username, 60)?;
+    let audit_views: Vec<AdminAuditView> = audit
+        .iter()
+        .map(|(id, ts, event, username, source, detail)| AdminAuditView {
+            id: *id,
+            ts: crate::selfservice::fmt_age(now, *ts),
+            event,
+            username,
+            source,
+            detail,
+        })
+        .collect();
+    page(
+        AdminUserTpl {
+            admin: &admin.username,
+            username: &target.username,
+            display: &target.display_name,
+            email: &target.email,
+            enabled: target.enabled,
+            totp_enabled: target.totp_enabled,
+            recovery_remaining,
+            created,
+            groups: &groups,
+            sessions: &sessions,
+            apps: &apps,
+            passkeys: &passkeys,
+            links: &links,
+            audit: &audit_views,
             csrf: &csrf,
         },
         StatusCode::OK,
@@ -124,6 +313,7 @@ pub struct GroupForm {
     pub group: Option<String>,
     pub action: Option<String>,
     pub csrf: Option<String>,
+    pub next: Option<String>,
 }
 
 /// POST /admin/groups — add or remove a group membership.
@@ -176,7 +366,7 @@ pub async fn groups_post(
         }
     };
     let _ = app.store.audit("admin_groups", &user.username, "", &note);
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
 }
 
 #[derive(Deserialize)]
@@ -187,6 +377,7 @@ pub struct UserCreateForm {
     pub email: Option<String>,
     pub groups: Option<String>,
     pub csrf: Option<String>,
+    pub next: Option<String>,
 }
 
 /// POST /admin/users/create — create a local user.
@@ -276,13 +467,14 @@ pub async fn users_create(
         }
         Err(e) => return Err(e.into()),
     }
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
 }
 
 #[derive(Deserialize)]
 pub struct UserActionForm {
     pub username: Option<String>,
     pub csrf: Option<String>,
+    pub next: Option<String>,
 }
 
 /// POST /admin/users/delete — delete a user and all their credentials.
@@ -314,7 +506,7 @@ pub async fn users_delete(
             .store
             .audit("admin_user_deleted", &admin.username, "", &username);
     }
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(None, "/admin"))
 }
 
 #[derive(Deserialize)]
@@ -322,6 +514,7 @@ pub struct UserPasswordForm {
     pub username: Option<String>,
     pub password: Option<String>,
     pub csrf: Option<String>,
+    pub next: Option<String>,
 }
 
 /// POST /admin/users/password — set a new local password and revoke access.
@@ -371,7 +564,7 @@ pub async fn users_password(
     let _ = app
         .store
         .audit("admin_password_reset", &admin.username, "", &user.username);
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
 }
 
 #[derive(Deserialize)]
@@ -379,6 +572,7 @@ pub struct UserToggleForm {
     pub username: Option<String>,
     pub enabled: Option<String>,
     pub csrf: Option<String>,
+    pub next: Option<String>,
 }
 
 /// POST /admin/users/toggle — enable or disable an account.
@@ -420,7 +614,7 @@ pub async fn users_toggle(
     let _ = app
         .store
         .audit("admin_user_toggled", &admin.username, "", &note);
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
 }
 
 /// POST /admin/users/mfa-reset — clear TOTP, recovery codes, and passkeys.
@@ -457,7 +651,7 @@ pub async fn users_mfa_reset(
     let _ = app
         .store
         .audit("admin_mfa_reset", &admin.username, "", &note);
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
 }
 
 /// POST /admin/users/unlock — clear login/TOTP throttle buckets.
@@ -489,7 +683,7 @@ pub async fn users_unlock(
     let _ = app
         .store
         .audit("admin_user_unlocked", &admin.username, "", &user.username);
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
 }
 
 /// POST /admin/users/revoke — sign out all sessions and OAuth tokens.
@@ -521,7 +715,7 @@ pub async fn users_revoke(
     let _ = app
         .store
         .audit("admin_user_revoked", &admin.username, "", &user.username);
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
 }
 
 #[derive(Deserialize)]
@@ -530,6 +724,7 @@ pub struct UserProfileForm {
     pub display: Option<String>,
     pub email: Option<String>,
     pub csrf: Option<String>,
+    pub next: Option<String>,
 }
 
 /// POST /admin/users/profile — edit display name and e-mail address.
@@ -583,7 +778,164 @@ pub async fn users_profile(
     let _ = app
         .store
         .audit("admin_user_profile", &admin.username, "", &note);
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyDeleteForm {
+    pub username: Option<String>,
+    pub id: Option<String>,
+    pub csrf: Option<String>,
+    pub next: Option<String>,
+}
+
+/// POST /admin/users/passkey-delete — remove one passkey credential.
+pub async fn users_passkey_delete(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<PasskeyDeleteForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, f.csrf.as_deref()).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(username) = f.username.as_deref().and_then(clean_username) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "username is required.".into(),
+        ));
+    };
+    let Some(id) = f.id.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "id is required.".into(),
+        ));
+    };
+    let Some(user) = app.store.find_user(&username)? else {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Admin",
+            "No such user.".into(),
+        ));
+    };
+    if app.store.delete_webauthn_credential(id, user.id)? {
+        let _ = app.store.audit(
+            "admin_passkey_removed",
+            &admin.username,
+            "",
+            &format!("{username} {id}"),
+        );
+    }
+    let fallback = format!("/admin/users/{username}");
+    Ok(admin_redirect(f.next.as_deref(), &fallback))
+}
+
+#[derive(Deserialize)]
+pub struct IdentityUnlinkForm {
+    pub username: Option<String>,
+    pub source: Option<String>,
+    pub csrf: Option<String>,
+    pub next: Option<String>,
+}
+
+/// POST /admin/users/identity-unlink — remove a linked upstream identity.
+pub async fn users_identity_unlink(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<IdentityUnlinkForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, f.csrf.as_deref()).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(username) = f.username.as_deref().and_then(clean_username) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "username is required.".into(),
+        ));
+    };
+    let Some(source) = f.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "source is required.".into(),
+        ));
+    };
+    let Some(user) = app.store.find_user(&username)? else {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Admin",
+            "No such user.".into(),
+        ));
+    };
+    if app.store.unlink_identity(user.id, source)? {
+        let _ = app.store.audit(
+            "admin_identity_unlinked",
+            &admin.username,
+            "",
+            &format!("{username} {source}"),
+        );
+    }
+    let fallback = format!("/admin/users/{username}");
+    Ok(admin_redirect(f.next.as_deref(), &fallback))
+}
+
+#[derive(Deserialize)]
+pub struct AppRevokeForm {
+    pub username: Option<String>,
+    pub client_id: Option<String>,
+    pub csrf: Option<String>,
+    pub next: Option<String>,
+}
+
+/// POST /admin/users/app-revoke — revoke an authorized application grant.
+pub async fn users_app_revoke(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<AppRevokeForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, f.csrf.as_deref()).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(username) = f.username.as_deref().and_then(clean_username) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "username is required.".into(),
+        ));
+    };
+    let Some(client_id) = f
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "client_id is required.".into(),
+        ));
+    };
+    let Some(user) = app.store.find_user(&username)? else {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Admin",
+            "No such user.".into(),
+        ));
+    };
+    app.store.revoke_consent(user.id, client_id)?;
+    let _ = app.store.audit(
+        "admin_app_revoked",
+        &admin.username,
+        "",
+        &format!("{username} {client_id}"),
+    );
+    let fallback = format!("/admin/users/{username}");
+    Ok(admin_redirect(f.next.as_deref(), &fallback))
 }
 
 #[derive(Deserialize)]
@@ -591,6 +943,7 @@ pub struct ClientForm {
     pub client_id: Option<String>,
     pub action: Option<String>,
     pub csrf: Option<String>,
+    pub next: Option<String>,
 }
 
 /// POST /admin/clients — revoke a client or toggle its capabilities.
@@ -665,5 +1018,5 @@ pub async fn clients_post(
             ));
         }
     }
-    Ok(axum::response::Redirect::to("/admin").into_response())
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
 }

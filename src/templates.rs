@@ -196,7 +196,42 @@ pub struct AdminUserView<'a> {
     pub email: &'a str,
     pub enabled: bool,
     pub totp_enabled: bool,
+    pub mfa_enabled: bool,
     pub groups: &'a [String],
+}
+
+/// Admin user-detail session row.
+pub struct AdminSessionView {
+    pub sid: String,
+    pub seen: String,
+}
+
+/// Admin user-detail authorized application row.
+pub struct AdminUserAppView {
+    pub client_id: String,
+    pub name: String,
+    pub scopes: String,
+}
+
+/// Admin user-detail page.
+#[derive(Template)]
+#[template(path = "admin_user.html")]
+pub struct AdminUserTpl<'a> {
+    pub admin: &'a str,
+    pub username: &'a str,
+    pub display: &'a str,
+    pub email: &'a str,
+    pub enabled: bool,
+    pub totp_enabled: bool,
+    pub recovery_remaining: i64,
+    pub created: String,
+    pub groups: &'a [String],
+    pub sessions: &'a [AdminSessionView],
+    pub apps: &'a [AdminUserAppView],
+    pub passkeys: &'a [(String, String)],
+    pub links: &'a [(String, String)],
+    pub audit: &'a [AdminAuditView<'a>],
+    pub csrf: &'a str,
 }
 
 /// Admin console rows: one audit event.
@@ -229,4 +264,14 @@ pub struct AdminTpl<'a> {
     pub audit: &'a [AdminAuditView<'a>],
     pub clients: &'a [AdminClientView<'a>],
     pub csrf: &'a str,
+    pub q: &'a str,
+    pub status_filter: &'a str,
+    pub mfa_filter: &'a str,
+    pub aq: &'a str,
+    pub total_users: usize,
+    pub enabled_users: usize,
+    pub mfa_users: usize,
+    pub shown_users: usize,
+    pub active_sessions: i64,
+    pub client_count: usize,
 }

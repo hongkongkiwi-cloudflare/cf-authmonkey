@@ -2928,3 +2928,165 @@ async fn cli_user_lifecycle_commands() {
     );
     assert!(store.find_user("bob").unwrap().is_none());
 }
+
+#[tokio::test]
+async fn admin_user_directory_detail_and_actions() {
+    let (router, store, _dir) = setup();
+    let hash = crypto::hash_password(b"bob-password-1").unwrap();
+    store
+        .create_user("bob", &hash, "Bob Builder", "bob@example.com")
+        .unwrap();
+    store.add_group("bob", "staff").unwrap();
+    let bob = store.find_user("bob").unwrap().unwrap();
+    store
+        .add_webauthn_credential("cred-bob", bob.id, "{}", "laptop")
+        .unwrap();
+    store
+        .link_identity("github", "sub-b", bob.id, "bob@example.com")
+        .unwrap();
+    add_public_client(&store, "mcp-app", vec!["mcp"]);
+    let now = authmonkey::now();
+    store
+        .grant_consent(bob.id, "mcp-app", &["mcp".to_string()])
+        .unwrap();
+    store
+        .put_access_token("bob-token", Some(bob.id), "mcp-app", "mcp", "", now, 3600)
+        .unwrap();
+    store.create_session(bob.id, &[9u8; 32], now, 3600).unwrap();
+
+    let admin_token = crypto::random_token().unwrap();
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(alice.id, &crypto::token_hash(&admin_token), now, 3600)
+        .unwrap();
+    let admin_cookie = format!("am_session={}", crypto::hex(&admin_token));
+
+    // Search/filter directory.
+    let resp = send(
+        &router,
+        "GET",
+        "/admin?q=bob&status=enabled&mfa=yes",
+        &[("cookie", admin_cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("1 of 2 shown"), "page={page}");
+    assert!(page.contains("/admin/users/bob"));
+    let resp = send(
+        &router,
+        "GET",
+        "/admin?q=does-not-exist",
+        &[("cookie", admin_cookie.as_str())],
+        "",
+    )
+    .await;
+    assert!(
+        body_string(resp)
+            .await
+            .contains("No users match this search.")
+    );
+
+    // Detail page.
+    let resp = send(
+        &router,
+        "GET",
+        "/admin/users/bob",
+        &[("cookie", admin_cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let detail = body_string(resp).await;
+    assert!(detail.contains("Bob Builder"));
+    assert!(detail.contains("bob@example.com"));
+    assert!(detail.contains("cred-bob"));
+    assert!(detail.contains("github"));
+    assert!(detail.contains("mcp-app"));
+    assert!(detail.contains("staff"));
+    let csrf = hidden_csrf(&detail);
+    let headers = [
+        ("cookie", admin_cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/passkey-delete",
+        &headers,
+        &format!("csrf={csrf}&username=bob&id=cred-bob&next=%2Fadmin%2Fusers%2Fbob"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers().get(header::LOCATION).unwrap(),
+        "/admin/users/bob"
+    );
+    assert!(store.list_webauthn_credentials(bob.id).unwrap().is_empty());
+
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/identity-unlink",
+        &headers,
+        &format!("csrf={csrf}&username=bob&source=github&next=%2Fadmin%2Fusers%2Fbob"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(store.list_links(bob.id).unwrap().is_empty());
+
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/app-revoke",
+        &headers,
+        &format!("csrf={csrf}&username=bob&client_id=mcp-app&next=%2Fadmin%2Fusers%2Fbob"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(store.list_consents(bob.id).unwrap().is_empty());
+    assert!(store.find_access_token("bob-token", now).unwrap().is_none());
+
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/toggle",
+        &headers,
+        &format!("csrf={csrf}&username=bob&enabled=0&next=%2Fadmin%2Fusers%2Fbob"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers().get(header::LOCATION).unwrap(),
+        "/admin/users/bob"
+    );
+    assert!(!store.find_user("bob").unwrap().unwrap().enabled);
+
+    // Unsafe next falls back to the admin root.
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/users/toggle",
+        &headers,
+        &format!("csrf={csrf}&username=bob&enabled=1&next=%2F%2Fevil.example"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers().get(header::LOCATION).unwrap(), "/admin");
+
+    let resp = send(
+        &router,
+        "GET",
+        "/admin/users/nope",
+        &[("cookie", admin_cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let resp = send(&router, "GET", "/admin.js", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("data-confirm"));
+}

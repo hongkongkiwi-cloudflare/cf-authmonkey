@@ -135,6 +135,22 @@ pub fn router(app: App) -> Router {
         .route("/admin/users/unlock", post(crate::admin::users_unlock))
         .route("/admin/users/revoke", post(crate::admin::users_revoke))
         .route("/admin/users/profile", post(crate::admin::users_profile))
+        .route(
+            "/admin/users/passkey-delete",
+            post(crate::admin::users_passkey_delete),
+        )
+        .route(
+            "/admin/users/identity-unlink",
+            post(crate::admin::users_identity_unlink),
+        )
+        .route(
+            "/admin/users/app-revoke",
+            post(crate::admin::users_app_revoke),
+        )
+        .route(
+            "/admin/users/{username}",
+            get(crate::admin::admin_user_page),
+        )
         .route("/introspect", post(crate::issuer::introspect))
         .route("/revoke", post(crate::issuer::revoke))
         .route(
@@ -187,6 +203,7 @@ pub fn router(app: App) -> Router {
         .route("/style.css", get(style_css))
         .route("/passkey-login.js", get(passkey_login_js))
         .route("/passkeys.js", get(passkeys_js))
+        .route("/admin.js", get(admin_js))
         .layer(DefaultBodyLimit::max(MAX_LOGIN_BODY))
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
@@ -1470,6 +1487,10 @@ async fn passkey_login_js() -> Response {
 
 async fn passkeys_js() -> Response {
     static_js(include_str!("../templates/passkeys.js"))
+}
+
+async fn admin_js() -> Response {
+    static_js(include_str!("../templates/admin.js"))
 }
 
 fn static_js(src: &'static str) -> Response {

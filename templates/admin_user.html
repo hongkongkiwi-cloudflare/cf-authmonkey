@@ -1,0 +1,239 @@
+{% extends "base.html" %}
+{% block title %}{{ username }} · AuthMonkey admin{% endblock %}
+{% block content %}
+<nav class="admin-nav" aria-label="Admin sections">
+  <a href="/admin">Overview</a>
+  <a href="/admin#users" class="active">Users</a>
+  <a href="/admin#clients">OAuth clients</a>
+  <a href="/admin#audit">Audit log</a>
+  <a href="/account">My account</a>
+</nav>
+
+<p class="breadcrumb"><a href="/admin">Admin</a> / <span>{{ username }}</span></p>
+
+<div class="page-head">
+  <div>
+    <h1>{{ username }}{% if !display.is_empty() %} <span class="muted">· {{ display }}</span>{% endif %}</h1>
+    <p class="muted">Created {{ created }}{% if !email.is_empty() %} · {{ email }}{% endif %} · signed in as {{ admin }}</p>
+  </div>
+  <div class="badges">
+    {% if enabled %}<span class="badge badge-ok">Enabled</span>{% else %}<span class="badge badge-off">Disabled</span>{% endif %}
+    {% if totp_enabled %}<span class="badge badge-info">TOTP</span>{% endif %}
+    {% if !passkeys.is_empty() %}<span class="badge badge-info">Passkey</span>{% endif %}
+    {% if !totp_enabled && passkeys.is_empty() %}<span class="badge badge-muted">No MFA</span>{% endif %}
+  </div>
+</div>
+
+<section class="actions-bar" aria-label="User actions">
+  <form method="post" action="/admin/users/toggle" class="inline" data-confirm="{% if enabled %}Disable {{ username }}? This revokes their sessions and tokens.{% else %}Enable {{ username }}?{% endif %}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="username" value="{{ username }}">
+    <input type="hidden" name="enabled" value="{% if enabled %}0{% else %}1{% endif %}">
+    <input type="hidden" name="next" value="/admin/users/{{ username }}">
+    <button type="submit" class="small secondary">{% if enabled %}Disable account{% else %}Enable account{% endif %}</button>
+  </form>
+  <form method="post" action="/admin/users/unlock" class="inline">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="username" value="{{ username }}">
+    <input type="hidden" name="next" value="/admin/users/{{ username }}">
+    <button type="submit" class="small secondary">Clear lockouts</button>
+  </form>
+  <form method="post" action="/admin/users/revoke" class="inline" data-confirm="Sign out all sessions and revoke all app tokens for {{ username }}?">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="username" value="{{ username }}">
+    <input type="hidden" name="next" value="/admin/users/{{ username }}">
+    <button type="submit" class="small secondary">Revoke sessions &amp; tokens</button>
+  </form>
+  <form method="post" action="/admin/users/mfa-reset" class="inline" data-confirm="Reset TOTP, recovery codes and passkeys for {{ username }}?">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="username" value="{{ username }}">
+    <input type="hidden" name="next" value="/admin/users/{{ username }}">
+    <button type="submit" class="small secondary">Reset MFA</button>
+  </form>
+  <form method="post" action="/admin/users/delete" class="inline" data-confirm="Permanently delete {{ username }} and all credentials?">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="username" value="{{ username }}">
+    <button type="submit" class="small danger">Delete user</button>
+  </form>
+</section>
+
+<div class="detail-grid">
+  <section class="card">
+    <h2>Profile</h2>
+    <form method="post" action="/admin/users/profile" class="grid-form">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="username" value="{{ username }}">
+      <input type="hidden" name="next" value="/admin/users/{{ username }}">
+      <label for="pf_username">Username</label>
+      <input id="pf_username" type="text" value="{{ username }}" disabled>
+      <label for="pf_display">Display name</label>
+      <input id="pf_display" type="text" name="display" value="{{ display }}" maxlength="200">
+      <label for="pf_email">Email</label>
+      <input id="pf_email" type="email" name="email" value="{{ email }}" maxlength="254">
+      <button type="submit">Save profile</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Groups</h2>
+    {% if groups.is_empty() %}<p class="muted small">No group memberships.</p>{% endif %}
+    <div class="chip-list">
+    {% for g in groups %}
+      <form method="post" action="/admin/groups" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="username" value="{{ username }}">
+        <input type="hidden" name="group" value="{{ g }}">
+        <input type="hidden" name="action" value="remove">
+        <input type="hidden" name="next" value="/admin/users/{{ username }}">
+        <span class="chip">{{ g }} <button type="submit" class="chip-remove" aria-label="Remove {{ username }} from {{ g }}" title="Remove">×</button></span>
+      </form>
+    {% endfor %}
+    </div>
+    <form method="post" action="/admin/groups" class="inline-form">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="username" value="{{ username }}">
+      <input type="hidden" name="action" value="add">
+      <input type="hidden" name="next" value="/admin/users/{{ username }}">
+      <input type="text" name="group" placeholder="add group" aria-label="Add group" maxlength="64" required>
+      <button type="submit" class="small">Add group</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Password</h2>
+    <form method="post" action="/admin/users/password" class="inline-form" data-confirm="Set a new password for {{ username }}? Their sessions and app tokens will be revoked.">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="username" value="{{ username }}">
+      <input type="hidden" name="next" value="/admin/users/{{ username }}">
+      <input type="password" name="password" placeholder="new password (min 8 chars)" minlength="8" maxlength="1024" autocomplete="new-password" aria-label="New password for {{ username }}" required>
+      <button type="submit" class="small">Reset password</button>
+    </form>
+    <p class="muted small">Resetting a password signs out all sessions and revokes app tokens.</p>
+  </section>
+
+  <section class="card">
+    <h2>Two-factor &amp; credentials</h2>
+    <dl class="kv">
+      <dt>Authenticator app (TOTP)</dt>
+      <dd>{% if totp_enabled %}<span class="badge badge-ok">Enabled</span>{% else %}<span class="badge badge-muted">Not enabled</span>{% endif %}</dd>
+      <dt>Recovery codes remaining</dt>
+      <dd>{{ recovery_remaining }}</dd>
+    </dl>
+
+    <h3>Passkeys</h3>
+    {% if passkeys.is_empty() %}
+    <p class="muted small">No passkeys registered.</p>
+    {% else %}
+    <ul class="passkeys">
+      {% for (id, label) in passkeys %}
+      <li>
+        <code>{{ id|truncate(24) }}</code> — {{ label }}
+        <form method="post" action="/admin/users/passkey-delete" class="inline" data-confirm="Remove this passkey from {{ username }}?">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="username" value="{{ username }}">
+          <input type="hidden" name="id" value="{{ id }}">
+          <input type="hidden" name="next" value="/admin/users/{{ username }}">
+          <button type="submit" class="small danger">Remove</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+
+    <h3>Linked sign-in identities</h3>
+    {% if links.is_empty() %}
+    <p class="muted small">No external identity providers linked.</p>
+    {% else %}
+    <ul class="links">
+      {% for (source, email) in links %}
+      <li>
+        <strong>{{ source }}</strong> <span class="muted">({{ email }})</span>
+        <form method="post" action="/admin/users/identity-unlink" class="inline" data-confirm="Unlink {{ source }} from {{ username }}?">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="username" value="{{ username }}">
+          <input type="hidden" name="source" value="{{ source }}">
+          <input type="hidden" name="next" value="/admin/users/{{ username }}">
+          <button type="submit" class="small danger">Unlink</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+</div>
+
+<section class="card">
+  <h2>Sessions</h2>
+  {% if sessions.is_empty() %}
+  <p class="muted small">No active sessions.</p>
+  {% else %}
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Session</th><th>Last activity</th></tr></thead>
+    <tbody>
+    {% for s in sessions %}
+    <tr><td><code>{{ s.sid }}</code></td><td class="muted">{{ s.seen }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Authorized applications</h2>
+  {% if apps.is_empty() %}
+  <p class="muted small">No authorized applications.</p>
+  {% else %}
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Application</th><th>Scopes</th><th></th></tr></thead>
+    <tbody>
+    {% for a in apps %}
+    <tr>
+      <td>{{ a.name }} <span class="muted small">({{ a.client_id }})</span></td>
+      <td class="small">{{ a.scopes }}</td>
+      <td>
+        <form method="post" action="/admin/users/app-revoke" class="inline" data-confirm="Revoke {{ a.name }} access and tokens for {{ username }}?">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="username" value="{{ username }}">
+          <input type="hidden" name="client_id" value="{{ a.client_id }}">
+          <input type="hidden" name="next" value="/admin/users/{{ username }}">
+          <button type="submit" class="small danger">Revoke</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Recent activity</h2>
+  {% if audit.is_empty() %}
+  <p class="muted small">No audit events for this user yet.</p>
+  {% else %}
+  <div class="table-wrap">
+  <table class="audit">
+    <thead><tr><th>#</th><th>When</th><th>Event</th><th>User</th><th>Source</th><th>Detail</th></tr></thead>
+    <tbody>
+    {% for a in audit %}
+    <tr>
+      <td>{{ a.id }}</td>
+      <td>{{ a.ts }}</td>
+      <td><code>{{ a.event }}</code></td>
+      <td>{{ a.username }}</td>
+      <td>{{ a.source }}</td>
+      <td class="small">{{ a.detail }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+
+<script src="/admin.js" defer></script>
+{% endblock %}

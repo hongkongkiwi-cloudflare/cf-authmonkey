@@ -358,16 +358,27 @@ validation only, cookies stay host-only).
 
 ## Admin console
 
-`/admin` (members of the `admins` group only) has the operator pages:
+`/admin` (members of the `admins` group only) has an operator dashboard with
+stats (users, enabled, MFA enrolled, active sessions, OAuth clients) and:
 
-- create users (username, display name, e-mail, groups, password),
-- edit display name / e-mail, toggle enable/disable, reset password, reset
-  TOTP/recovery codes/passkeys, clear lockouts, revoke all sessions and app
-  tokens, delete users, and add/remove group memberships (the `admins` group
-  gates this page),
-- recent audit events (the last 150 entries),
-- OAuth clients: revoke clients, toggle `allow_introspect` and
+- **User directory**: search by username/display/e-mail/group, filter by
+  status and MFA enrollment, status/MFA badges, group chips, quick
+  enable/disable, and create-user form.
+- **User detail page** (`/admin/users/<name>`): profile edit, toggle
+  enable/disable, reset password, reset TOTP/recovery codes/passkeys, clear
+  lockouts, revoke all sessions and app tokens, delete user, and manage:
+  - group memberships,
+  - TOTP status + remaining recovery codes,
+  - passkeys (remove individually),
+  - linked external identities (unlink),
+  - active sessions,
+  - authorized applications (revoke consent/tokens),
+  - recent per-user audit events.
+- **Audit log**: searchable/filterable latest 150 matching events.
+- **OAuth clients**: revoke clients, toggle `allow_introspect` and
   `allow_client_credentials`.
+- Destructive actions prompt for confirmation (same-origin `admin.js`,
+  compatible with the strict CSP).
 
 CLI equivalents: `authmonkey user add|passwd|enable|unlock|mfa-reset|sessions-revoke|rm|list [--json]`
 and `authmonkey --version`. `authmonkey check` also warns about missing secret

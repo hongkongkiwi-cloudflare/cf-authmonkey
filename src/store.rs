@@ -55,6 +55,7 @@ pub struct UserRow {
     pub email: String,
     pub enabled: bool,
     pub totp_enabled: bool,
+    pub mfa_enabled: bool,
     pub created_at: i64,
     pub groups: Vec<String>,
 }
@@ -716,7 +717,9 @@ impl Store {
     pub fn list_users(&self) -> Result<Vec<UserRow>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT username, display_name, email, enabled, totp_enabled, created_at
+            "SELECT username, display_name, email, enabled, totp_enabled,
+                    EXISTS(SELECT 1 FROM webauthn_credentials w WHERE w.user_id = users.id),
+                    created_at
              FROM users ORDER BY username",
         )?;
         let mut base = Vec::new();
@@ -728,13 +731,15 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)? != 0,
                 r.get::<_, i64>(4)? != 0,
-                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, i64>(6)?,
             ));
         }
         drop(it);
         drop(stmt);
         let mut rows = Vec::with_capacity(base.len());
-        for (username, display_name, email, enabled, totp_enabled, created_at) in base {
+        for (username, display_name, email, enabled, totp_enabled, has_passkey, created_at) in base
+        {
             let mut groups = Vec::new();
             let mut g = conn.prepare(
                 "SELECT g.name FROM user_groups ug
@@ -752,11 +757,59 @@ impl Store {
                 email,
                 enabled,
                 totp_enabled,
+                mfa_enabled: totp_enabled || has_passkey,
                 created_at,
                 groups,
             });
         }
         Ok(rows)
+    }
+
+    pub fn list_groups_for_username(&self, username: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT g.name FROM user_groups ug
+             JOIN groups g ON g.id = ug.group_id
+             JOIN users u ON u.id = ug.user_id
+             WHERE u.username = ?1 ORDER BY g.name",
+        )?;
+        let mut rows = Vec::new();
+        let mut it = stmt.query(params![username])?;
+        while let Some(r) = it.next()? {
+            rows.push(r.get::<_, String>(0)?);
+        }
+        Ok(rows)
+    }
+
+    pub fn list_user_audit(&self, username: &str, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, event, username, remote, detail FROM audit
+             WHERE username = ?1 OR detail = ?1 OR detail LIKE ?2
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let pattern = format!("%{username}%");
+        let rows = stmt
+            .query_map(params![username, pattern, limit], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn count_active_sessions(&self, now: i64) -> Result<i64, StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM sessions WHERE expires_at > ?1",
+            params![now],
+            |r| r.get(0),
+        )?)
     }
 
     // ---- sessions ----
