@@ -184,7 +184,12 @@ impl ToSql for DbValue {
     ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
         match self {
             DbValue::Null => Ok(IsNull::Yes),
-            DbValue::Int(i) => i.to_sql(ty, out),
+            DbValue::Int(i) => match *ty {
+                Type::INT2 => (*i as i16).to_sql(ty, out),
+                Type::INT4 => (*i as i32).to_sql(ty, out),
+                Type::BOOL => (*i != 0).to_sql(ty, out),
+                _ => i.to_sql(ty, out),
+            },
             DbValue::Text(s) => s.to_sql(ty, out),
             DbValue::Blob(b) => b.to_sql(ty, out),
         }

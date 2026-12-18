@@ -153,13 +153,22 @@ impl Store {
         email: &str,
         exclude_username: Option<&str>,
     ) -> Result<bool, StoreError> {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM users
-             WHERE email != '' AND lower(email) = lower(?1)
-               AND (?2 IS NULL OR username != ?2)",
-            params![email, exclude_username],
-            |r| r.get(0),
-        )?;
+        let count: i64 = if let Some(exclude) = exclude_username {
+            conn.query_row(
+                "SELECT COUNT(*) FROM users
+                 WHERE email != '' AND lower(email) = lower(?1)
+                   AND username != ?2",
+                params![email, exclude],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM users
+                 WHERE email != '' AND lower(email) = lower(?1)",
+                params![email],
+                |r| r.get(0),
+            )?
+        };
         Ok(count > 0)
     }
 

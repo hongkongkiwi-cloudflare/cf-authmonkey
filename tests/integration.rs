@@ -3123,11 +3123,12 @@ fn postgres_backend_smoke() {
     store.set_required_actions(id, &[]).unwrap();
 
     let now = authmonkey::now();
+    let session_token = crypto::random_token().unwrap();
     let csrf = store
-        .create_session_full(id, &[7u8; 32], now, 3600, "", "1.2.3.4", "ua-test")
+        .create_session_full(id, &session_token, now, 3600, "", "1.2.3.4", "ua-test")
         .unwrap();
     assert!(!csrf.is_empty());
-    let sess = store.session_user(&[7u8; 32], now).unwrap().unwrap();
+    let sess = store.session_user(&session_token, now).unwrap().unwrap();
     assert_eq!(sess.ip, "1.2.3.4");
     assert!(
         store
