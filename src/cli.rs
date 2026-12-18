@@ -13,6 +13,8 @@ pub fn run(argv: &[String]) -> Result<i32> {
         Some("serve") => cmd_serve(&argv[1..]),
         Some("backup") => cmd_backup(&argv[1..]),
         Some("check") => cmd_check(&argv[1..]),
+        Some("key") => cmd_key(&argv[1..]),
+        Some("token") => cmd_token(&argv[1..]),
         Some("user") => cmd_user(&argv[1..]),
         Some("--version") | Some("-V") => {
             println!("authmonkey {}", env!("CARGO_PKG_VERSION"));
@@ -45,6 +47,11 @@ usage:
   authmonkey user sessions-revoke <USERNAME> [--config PATH]
   authmonkey user rm <USERNAME> --yes [--config PATH]
   authmonkey user list [--json] [--config PATH]
+  authmonkey key rotate [--config PATH]
+  authmonkey key list [--config PATH]
+  authmonkey token create <NAME> [--scopes admin|read] [--expires-days N] [--config PATH]
+  authmonkey token list [--config PATH]
+  authmonkey token revoke <ID> [--config PATH]
   authmonkey --version
 
 Passwords are read from stdin, one line. `backup` writes a consistent snapshot of the SQLite store (safe while the service runs). The default config file is
@@ -169,15 +176,98 @@ fn cmd_backup(args: &[String]) -> Result<i32> {
         bail!("refusing to overwrite existing file: {dest}");
     }
     let cfg = config_from(args)?;
-    let store = Store::open(&cfg.database)?;
+    let store = Store::from_config(&cfg)?;
     store.backup_to(Path::new(&dest))?;
     println!("backup written to {dest}");
     Ok(0)
 }
 
+fn cmd_key(args: &[String]) -> Result<i32> {
+    let cfg = config_from(args)?;
+    let store = Store::from_config(&cfg)?;
+    match args.first().map(String::as_str) {
+        Some("rotate") => {
+            let key = crate::issuer::rotate_jwt_key(&store)?;
+            println!(
+                "rotated JWT signing key kid={} (old keys kept for 7d in JWKS)",
+                key.kid
+            );
+        }
+        Some("list") | None => {
+            crate::issuer::ensure_jwt_key(&store)?;
+            for k in store.list_jwt_keys()? {
+                println!(
+                    "{}\tactive={}\tcreated={}\tretired={}",
+                    k.kid,
+                    k.retired_at == 0,
+                    k.created_at,
+                    k.retired_at
+                );
+            }
+        }
+        Some(other) => bail!("unknown key command: {other} (use rotate or list)"),
+    }
+    Ok(0)
+}
+
+fn cmd_token(args: &[String]) -> Result<i32> {
+    let cfg = config_from(args)?;
+    let store = Store::from_config(&cfg)?;
+    match args.first().map(String::as_str) {
+        Some("create") => {
+            let Some(name) = positionals(args, &["--config", "--scopes", "--expires-days"])
+                .into_iter()
+                .nth(1)
+            else {
+                bail!(
+                    "usage: authmonkey token create <NAME> [--scopes admin|read] [--expires-days N]"
+                );
+            };
+            let scopes = flag(args, "--scopes").unwrap_or_else(|| "read".into());
+            for s in scopes.split([',', ' ']).filter(|s| !s.is_empty()) {
+                if s != "admin" && s != "read" {
+                    bail!("unknown scope: {s} (use admin or read)");
+                }
+            }
+            let expires_at = flag(args, "--expires-days")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|d| *d > 0)
+                .map(|d| crate::now() + d * 86400)
+                .unwrap_or(0);
+            let (id, raw) = store.create_api_token(&name, &scopes, "cli", expires_at)?;
+            store.audit("cli_token_created", "cli", "", &name)?;
+            println!("created API token id={id} name={name} scopes={scopes}");
+            println!("{raw}");
+        }
+        Some("list") => {
+            for t in store.list_api_tokens()? {
+                println!(
+                    "{}\t{}\tscopes={}\tcreated_by={}\tlast_used={}",
+                    t.id, t.name, t.scopes, t.created_by, t.last_used_at
+                );
+            }
+        }
+        Some("revoke") => {
+            let Some(id) = positionals(args, &["--config"])
+                .into_iter()
+                .nth(1)
+                .and_then(|s| s.parse::<i64>().ok())
+            else {
+                bail!("usage: authmonkey token revoke <ID>");
+            };
+            if !store.delete_api_token(id)? {
+                bail!("no such token: {id}");
+            }
+            println!("revoked API token {id}");
+        }
+        _ => bail!("usage: authmonkey token create|list|revoke ..."),
+    }
+    Ok(0)
+}
+
 fn cmd_check(args: &[String]) -> Result<i32> {
     let cfg = config_from(args)?;
-    let store = Store::open(&cfg.database)?;
+    let store = Store::from_config(&cfg)?;
     store.ping()?;
     let mut warnings = 0;
     for s in &cfg.sources {
@@ -247,7 +337,7 @@ fn user_unlock(args: &[String]) -> Result<i32> {
         "usage: authmonkey user unlock <USERNAME> [--config PATH]",
     )?;
     let cfg = config_from(args)?;
-    let store = Store::open(&cfg.database)?;
+    let store = Store::from_config(&cfg)?;
     let Some(user) = store.find_user(&username)? else {
         bail!("no such user: {username}");
     };
@@ -262,7 +352,7 @@ fn user_mfa_reset(args: &[String]) -> Result<i32> {
         "usage: authmonkey user mfa-reset <USERNAME> [--config PATH]",
     )?;
     let cfg = config_from(args)?;
-    let store = Store::open(&cfg.database)?;
+    let store = Store::from_config(&cfg)?;
     let Some(user) = store.find_user(&username)? else {
         bail!("no such user: {username}");
     };
@@ -287,7 +377,7 @@ fn user_sessions_revoke(args: &[String]) -> Result<i32> {
         "usage: authmonkey user sessions-revoke <USERNAME> [--config PATH]",
     )?;
     let cfg = config_from(args)?;
-    let store = Store::open(&cfg.database)?;
+    let store = Store::from_config(&cfg)?;
     let Some(user) = store.find_user(&username)? else {
         bail!("no such user: {username}");
     };
@@ -310,7 +400,7 @@ fn user_enable(args: &[String]) -> Result<i32> {
         other => bail!("state must be on or off, got {other}"),
     };
     let cfg = config_from(args)?;
-    let store = Store::open(&cfg.database)?;
+    let store = Store::from_config(&cfg)?;
     if !store.set_enabled(&username, enabled)? {
         bail!("no such user: {username}");
     }
@@ -343,9 +433,11 @@ fn user_add(args: &[String]) -> Result<i32> {
         }
     }
     let cfg = config_from(args)?;
+    let store = Store::from_config(&cfg)?;
     let password = read_password("password", flag(args, "--password-file").as_deref())?;
+    crate::password::validate_sync(&cfg, &store, None, &password)
+        .map_err(|e| anyhow::anyhow!(e))?;
     let hash = crypto::hash_password(password.as_bytes()).context("hash password")?;
-    let store = Store::open(&cfg.database)?;
     match store.create_user(
         &username,
         &hash,
@@ -373,12 +465,18 @@ fn user_passwd(args: &[String]) -> Result<i32> {
     };
     let username = normalize_username(&raw)?;
     let cfg = config_from(args)?;
+    let store = Store::from_config(&cfg)?;
+    let Some(user) = store.find_user(&username)? else {
+        bail!("no such user: {username}");
+    };
     let password = read_password("new password", flag(args, "--password-file").as_deref())?;
+    crate::password::validate_sync(&cfg, &store, Some(&user), &password)
+        .map_err(|e| anyhow::anyhow!(e))?;
     let hash = crypto::hash_password(password.as_bytes()).context("hash password")?;
-    let store = Store::open(&cfg.database)?;
-    if !store.set_password(&username, &hash)? {
+    if !store.set_password_with_history(&username, &hash, cfg.password_history_limit())? {
         bail!("no such user: {username}");
     }
+    store.remove_required_action(user.id, "change_password")?;
     if let Some(user) = store.find_user(&username)? {
         store.delete_all_sessions(user.id)?;
         store.revoke_all_user_tokens(user.id)?;
@@ -398,7 +496,7 @@ fn user_rm(args: &[String]) -> Result<i32> {
     }
     let username = normalize_username(&raw)?;
     let cfg = config_from(args)?;
-    let store = Store::open(&cfg.database)?;
+    let store = Store::from_config(&cfg)?;
     if !store.delete_user(&username)? {
         bail!("no such user: {username}");
     }
@@ -408,7 +506,7 @@ fn user_rm(args: &[String]) -> Result<i32> {
 
 fn user_list(args: &[String]) -> Result<i32> {
     let cfg = config_from(args)?;
-    let store = Store::open(&cfg.database)?;
+    let store = Store::from_config(&cfg)?;
     let rows = store.list_users()?;
     if args.iter().any(|a| a == "--json") {
         println!("{}", serde_json::to_string(&rows)?);

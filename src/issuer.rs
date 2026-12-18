@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Form, OriginalUri, Query, State};
+use axum::extract::{Form, OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
@@ -94,29 +94,34 @@ pub async fn metadata(State(app): State<Arc<App>>) -> Response {
     resp
 }
 
-/// RFC 8037-style JWKS document for the signing key.
+/// RFC 8037-style JWKS document for the active signing key plus recently
+/// retired keys (so rotations do not immediately invalidate old tokens).
 pub async fn jwks(State(app): State<Arc<App>>) -> Response {
-    let seed = match jwt_seed(&app) {
-        Ok(s) => s,
+    let keys = match jwt_keys_for_jwks(&app.store) {
+        Ok(k) if !k.is_empty() => k,
+        Ok(_) => {
+            tracing::error!("jwks: no signing keys");
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"keys": []}))).into_response();
+        }
         Err(e) => {
-            tracing::error!(error = %format!("{e:#}"), "jwks: no signing seed");
+            tracing::error!(error = %format!("{e:#}"), "jwks: key lookup failed");
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"keys": []}))).into_response();
         }
     };
-    let Some(kid) = crypto::jwt_kid(&seed) else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"keys": []}))).into_response();
-    };
-    let doc = json!({
-        "keys": [{
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "use": "sig",
-            "alg": "EdDSA",
-            "kid": kid,
-            "x": crypto::jwt_jwk_x(&seed),
-        }]
-    });
-    let mut resp = Json(doc).into_response();
+    let jwks: Vec<serde_json::Value> = keys
+        .iter()
+        .filter_map(|k| {
+            Some(json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "use": "sig",
+                "alg": "EdDSA",
+                "kid": k.kid,
+                "x": crypto::jwt_jwk_x(&k.seed)?,
+            }))
+        })
+        .collect();
+    let mut resp = Json(json!({ "keys": jwks })).into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("public, max-age=300"),
@@ -127,14 +132,76 @@ pub async fn jwks(State(app): State<Arc<App>>) -> Response {
 // ---- shared helpers ----
 
 const JWT_SEED_KV: &str = "jwt_ed25519_seed";
+const JWT_RETIRED_GRACE_SECS: i64 = 7 * 86400;
 
-/// The persisted Ed25519 seed (hex); generated once and stored in config_kv.
-pub fn jwt_seed(app: &App) -> anyhow::Result<String> {
-    if let Some(hex_seed) = app.store.kv_get(JWT_SEED_KV)? {
-        return Ok(hex_seed);
+/// The active Ed25519 signing key, initialized from the legacy config_kv
+/// seed (or a fresh random seed) on first use.
+pub fn ensure_jwt_key(store: &Store) -> anyhow::Result<crate::store::JwtKeyRow> {
+    if let Some(active) = store
+        .list_jwt_keys()?
+        .into_iter()
+        .find(|k| k.retired_at == 0)
+    {
+        return Ok(active);
     }
-    let candidate = crypto::hex(&crypto::random_token()?);
-    Ok(app.store.kv_get_or_init(JWT_SEED_KV, &candidate)?)
+    let seed = match store.kv_get(JWT_SEED_KV)? {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            let s = crypto::hex(&crypto::random_token()?);
+            store.kv_get_or_init(JWT_SEED_KV, &s)?;
+            s
+        }
+    };
+    let kid = crypto::jwt_kid(&seed).ok_or_else(|| anyhow::anyhow!("invalid JWT seed"))?;
+    let created_at = crate::now();
+    store.add_jwt_key(&kid, &seed, created_at)?;
+    Ok(crate::store::JwtKeyRow {
+        kid,
+        seed,
+        created_at,
+        retired_at: 0,
+    })
+}
+
+/// The persisted Ed25519 seed (hex) used for signing new tokens.
+pub fn jwt_seed(store: &Store) -> anyhow::Result<String> {
+    Ok(ensure_jwt_key(store)?.seed)
+}
+
+/// Retire the current signing key and create a new active one.
+pub fn rotate_jwt_key(store: &Store) -> anyhow::Result<crate::store::JwtKeyRow> {
+    ensure_jwt_key(store)?;
+    let now = crate::now();
+    store.retire_jwt_keys(now)?;
+    let seed = crypto::hex(&crypto::random_token()?);
+    let kid = crypto::jwt_kid(&seed).ok_or_else(|| anyhow::anyhow!("invalid JWT seed"))?;
+    store.add_jwt_key(&kid, &seed, now)?;
+    Ok(crate::store::JwtKeyRow {
+        kid,
+        seed,
+        created_at: now,
+        retired_at: 0,
+    })
+}
+
+/// Keys published in JWKS: active keys plus retired keys inside the grace window.
+pub fn jwt_keys_for_jwks(store: &Store) -> anyhow::Result<Vec<crate::store::JwtKeyRow>> {
+    let now = crate::now();
+    Ok(store
+        .list_jwt_keys()?
+        .into_iter()
+        .filter(|k| k.retired_at == 0 || k.retired_at > now - JWT_RETIRED_GRACE_SECS)
+        .collect())
+}
+
+/// Verify a compact JWT against any known signing key (active or retired).
+pub fn jwt_verify_any(store: &Store, token: &str) -> anyhow::Result<bool> {
+    for key in store.list_jwt_keys()? {
+        if crypto::jwt_verify(&key.seed, token).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn hash_token(value: &str) -> String {
@@ -322,7 +389,7 @@ fn issue_tokens(
 ) -> anyhow::Result<serde_json::Value> {
     let now = crate::now();
     // Access tokens are Ed25519-signed JWTs; the DB row (by SHA-256) revokes them.
-    let seed = jwt_seed(app)?;
+    let seed = jwt_seed(&app.store)?;
     let user = match user_id {
         Some(id) => {
             let user = app
@@ -953,7 +1020,7 @@ pub async fn introspect(
     };
     // JWTs must carry a valid EdDSA signature (the seed rotates → old JWTs die).
     let is_jwt = token.matches('.').count() == 2;
-    if is_jwt && crypto::jwt_verify(&jwt_seed(&app)?, token).is_none() {
+    if is_jwt && !jwt_verify_any(&app.store, token)? {
         return Ok(json_response(json!({"active": false}), StatusCode::OK));
     }
     let Some(info) = app
@@ -1068,7 +1135,7 @@ pub async fn userinfo(
     };
     // Access tokens are signed JWTs; reject tampered ones before the DB lookup.
     let is_jwt = token.matches('.').count() == 2;
-    if is_jwt && crypto::jwt_verify(&jwt_seed(&app)?, token).is_none() {
+    if is_jwt && !jwt_verify_any(&app.store, token)? {
         return Ok(bearer_error(
             StatusCode::UNAUTHORIZED,
             "invalid_token",
@@ -1259,4 +1326,128 @@ pub async fn register(
         body["client_secret"] = json!(secret);
     }
     Ok(json_response(body, StatusCode::CREATED))
+}
+
+// ---- RFC 7592 dynamic client management (basic client auth) ----
+
+fn dcr_client_auth(app: &App, headers: &HeaderMap, id: &str) -> Result<Client, Response> {
+    let client = app
+        .store
+        .find_client(id)
+        .map_err(|e| AppError::from(e).into_response())?
+        .ok_or_else(|| token_error(StatusCode::NOT_FOUND, "invalid_client", "unknown client"))?;
+    let (auth_id, secret) = client_credentials(headers, None, None);
+    if auth_id.as_deref() != Some(id) {
+        return Err(unauthorized_client("client authentication required"));
+    }
+    if !client.secret_hash.is_empty() {
+        let Some(secret) = secret else {
+            return Err(unauthorized_client("client secret required"));
+        };
+        if !ct_eq_str(&hash_token(&secret), &client.secret_hash) {
+            return Err(unauthorized_client("bad client secret"));
+        }
+    } else if secret.is_some_and(|s| !s.is_empty()) {
+        return Err(unauthorized_client("client has no secret"));
+    }
+    Ok(client)
+}
+
+fn dcr_metadata(client: &Client) -> serde_json::Value {
+    json!({
+        "client_id": client.id,
+        "client_name": client.name,
+        "redirect_uris": client.redirect_uris,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "scope": client.scopes.join(" "),
+        "token_endpoint_auth_method": if client.secret_hash.is_empty() { "none" } else { "client_secret_basic" },
+    })
+}
+
+pub async fn dcr_get(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let client = match dcr_client_auth(&app, &headers, &id) {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    Ok(json_response(dcr_metadata(&client), StatusCode::OK))
+}
+
+pub async fn dcr_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(f): Json<RegisterForm>,
+) -> Result<Response, AppError> {
+    let mut client = match dcr_client_auth(&app, &headers, &id) {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    if let Some(uris) = f.redirect_uris {
+        if uris.is_empty() || uris.len() > 16 {
+            return Ok(token_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_redirect_uri",
+                "redirect_uris must contain 1-16 entries",
+            ));
+        }
+        for uri in &uris {
+            if !uri.starts_with("https://") && !loopback(uri) {
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_redirect_uri",
+                    "redirect_uris must be https or loopback http",
+                ));
+            }
+            if uri.contains('#') || uri.chars().any(char::is_control) {
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_redirect_uri",
+                    "redirect_uri is malformed",
+                ));
+            }
+        }
+        client.redirect_uris = uris;
+    }
+    if let Some(scope) = f.scope.as_deref().filter(|s| !s.trim().is_empty()) {
+        let Some(scopes) = valid_scope(scope) else {
+            return Ok(token_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_scope",
+                "unsupported scope",
+            ));
+        };
+        client.scopes = scopes;
+    }
+    if let Some(name) = f.client_name {
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        let name = name.trim();
+        if !name.is_empty() {
+            client.name = name.chars().take(80).collect();
+        }
+    }
+    app.store.upsert_client(&client)?;
+    app.store
+        .audit("oauth_client_updated", &client.id, "", &client.name)?;
+    Ok(json_response(dcr_metadata(&client), StatusCode::OK))
+}
+
+pub async fn dcr_delete(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let client = match dcr_client_auth(&app, &headers, &id) {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    app.store.delete_client(&client.id)?;
+    let _ = app.store.revoke_all_client_tokens(&client.id);
+    app.store
+        .audit("oauth_client_deleted", &client.id, "", &client.name)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }

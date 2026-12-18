@@ -3090,3 +3090,370 @@ async fn admin_user_directory_detail_and_actions() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_string(resp).await.contains("data-confirm"));
 }
+
+#[test]
+fn postgres_backend_smoke() {
+    let Ok(url) = std::env::var("AUTHMONKEY_TEST_POSTGRES") else {
+        return;
+    };
+    let store = Store::open_postgres(&url).unwrap();
+    let suffix = crypto::hex(&crypto::random_token().unwrap());
+    let username = format!("pg{}", &suffix[..10]);
+    let email = format!("{username}@example.com");
+    let hash = crypto::hash_password(b"postgres-test-pw").unwrap();
+    let id = store.create_user(&username, &hash, "PG", &email).unwrap();
+    store.add_group(&username, "staff").unwrap();
+    assert_eq!(store.find_user(&username).unwrap().unwrap().id, id);
+
+    let (token_id, raw) = store.create_api_token("test", "read", "cli", 0).unwrap();
+    let token_hash = crypto::hex(&crypto::token_hash(raw.as_bytes()));
+    assert!(
+        store
+            .find_api_token(&token_hash, authmonkey::now())
+            .unwrap()
+            .is_some()
+    );
+    assert!(store.delete_api_token(token_id).unwrap());
+
+    store.add_required_action(id, "accept_terms").unwrap();
+    assert_eq!(
+        store.list_required_actions(id).unwrap(),
+        vec!["accept_terms".to_string()]
+    );
+    store.set_required_actions(id, &[]).unwrap();
+
+    let now = authmonkey::now();
+    let csrf = store
+        .create_session_full(id, &[7u8; 32], now, 3600, "", "1.2.3.4", "ua-test")
+        .unwrap();
+    assert!(!csrf.is_empty());
+    let sess = store.session_user(&[7u8; 32], now).unwrap().unwrap();
+    assert_eq!(sess.ip, "1.2.3.4");
+    assert!(
+        store
+            .list_user_sessions_meta(id)
+            .unwrap()
+            .iter()
+            .any(|r| r.4 == "1.2.3.4")
+    );
+
+    store.audit("pg_test", &username, "", "").unwrap();
+    assert!(store.latest_audit("pg_test").unwrap().is_some());
+    store.delete_user(&username).unwrap();
+    assert!(store.find_user(&username).unwrap().is_none());
+}
+
+#[test]
+fn password_history_is_kept_and_pruned() {
+    let (_router, store, _dir) = setup();
+    let alice = store.find_user("alice").unwrap().unwrap();
+    let original = alice.password_hash.clone();
+    for i in 1..=5 {
+        let hash = crypto::hash_password(format!("next-password-{i}").as_bytes()).unwrap();
+        assert!(store.set_password_with_history("alice", &hash, 3).unwrap());
+    }
+    let history = store.password_history_hashes(alice.id, 10).unwrap();
+    assert_eq!(history.len(), 3);
+    assert!(!history.contains(&original));
+}
+
+#[test]
+fn webhook_dispatch_delivers_signed_event() {
+    use std::io::{Read, Write};
+    let (_router, store, _dir) = setup();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        req
+    });
+    store
+        .create_webhook(
+            "hook",
+            &format!("http://{addr}/hook"),
+            "webhook-secret",
+            "login_success",
+            true,
+        )
+        .unwrap();
+    authmonkey::webhooks::init_cursor(&store).unwrap();
+    store
+        .audit("login_success", "alice", "127.0.0.1", "")
+        .unwrap();
+    let delivered = authmonkey::webhooks::dispatch_once(&store).unwrap();
+    assert_eq!(delivered, 1);
+    let req = handle.join().unwrap();
+    assert!(req.contains("X-AuthMonkey-Event: login_success"), "{req}");
+    assert!(req.contains("X-AuthMonkey-Signature: sha256="), "{req}");
+    let deliveries = store.list_webhook_deliveries(10).unwrap();
+    assert!(
+        deliveries
+            .iter()
+            .any(|d| d.event == "login_success" && d.status_code == 200 && d.delivered_at > 0)
+    );
+}
+
+#[tokio::test]
+async fn admin_api_and_impersonation_flow() {
+    let (router, store, _dir) = setup();
+    let (_, token) = store.create_api_token("admin", "admin", "root", 0).unwrap();
+    let auth = format!("Bearer {token}");
+    let json_headers = [
+        ("authorization", auth.as_str()),
+        ("content-type", "application/json"),
+    ];
+
+    let resp = send(
+        &router,
+        "GET",
+        "/api/admin/v1/openapi.json",
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("/users"));
+
+    let resp = send(
+        &router,
+        "POST",
+        "/api/admin/v1/users",
+        &json_headers,
+        r#"{"username":"apiuser","password":"api-password-123","display":"API User","email":"api@example.com","groups":["staff"],"required_actions":["accept_terms"]}"#,
+    )
+    .await;
+    let status = resp.status();
+    let text = body_string(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["user"]["username"], "apiuser");
+    assert_eq!(body["user"]["required_actions"][0], "accept_terms");
+
+    let resp = send(
+        &router,
+        "GET",
+        "/api/admin/v1/users/apiuser",
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(body["user"]["email"], "api@example.com");
+
+    let resp = send(
+        &router,
+        "PATCH",
+        "/api/admin/v1/users/apiuser",
+        &json_headers,
+        r#"{"display":"Renamed","required_actions":[],"groups":["beta"]}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(body["user"]["display_name"], "Renamed");
+    assert_eq!(body["user"]["groups"][0], "beta");
+
+    let (_, read_token) = store.create_api_token("read", "read", "root", 0).unwrap();
+    let read_auth = format!("Bearer {read_token}");
+    let resp = send(
+        &router,
+        "POST",
+        "/api/admin/v1/users",
+        &[
+            ("authorization", read_auth.as_str()),
+            ("content-type", "application/json"),
+        ],
+        r#"{"username":"nope","password":"nope-password-1"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = send(
+        &router,
+        "POST",
+        "/api/admin/v1/users/apiuser/password",
+        &json_headers,
+        r#"{"password":"reset-password-456"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(crypto::verify_password(
+        b"reset-password-456",
+        &store.find_user("apiuser").unwrap().unwrap().password_hash
+    ));
+
+    let resp = send(
+        &router,
+        "POST",
+        "/api/admin/v1/keys/rotate",
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &router,
+        "GET",
+        "/api/admin/v1/keys",
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert!(body["keys"].as_array().unwrap().len() >= 2);
+
+    let resp = send(
+        &router,
+        "POST",
+        "/api/admin/v1/webhooks",
+        &json_headers,
+        r#"{"name":"hook","url":"http://127.0.0.1:9/hook","events":"login_success"}"#,
+    )
+    .await;
+    let status = resp.status();
+    let text = body_string(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let hook_id = body["id"].to_string();
+    let resp = send(
+        &router,
+        "DELETE",
+        &format!("/api/admin/v1/webhooks/{hook_id}"),
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = send(
+        &router,
+        "POST",
+        "/api/admin/v1/users/alice/impersonate",
+        &[("authorization", auth.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let session_token = body["session_token"].as_str().unwrap();
+    let cookie = format!("am_session={session_token}");
+    let resp = send(
+        &router,
+        "GET",
+        "/account",
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("Impersonating alice"));
+}
+
+#[tokio::test]
+async fn invitation_and_required_actions_flow() {
+    let (router, store, _dir) = setup();
+    let alice = store.find_user("alice").unwrap().unwrap();
+    let admin_token = crypto::random_token().unwrap();
+    store
+        .create_session(
+            alice.id,
+            &crypto::token_hash(&admin_token),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let admin_cookie = format!("am_session={}", crypto::hex(&admin_token));
+    let resp = send(
+        &router,
+        "GET",
+        "/admin",
+        &[("cookie", admin_cookie.as_str())],
+        "",
+    )
+    .await;
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let headers = [
+        ("cookie", admin_cookie.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let resp = send(
+        &router,
+        "POST",
+        "/admin/invitations/create",
+        &headers,
+        &format!("csrf={csrf}&email=invitee%40example.com&groups=staff&next=%2Fadmin"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    let idx = page.find("/invite/").expect("invite link present") + "/invite/".len();
+    let invite_token: String = page[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    assert!(invite_token.len() >= 32);
+
+    let resp = send(&router, "GET", &format!("/invite/{invite_token}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csrf_cookie = cookie_pair(set_cookie(&resp, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(resp).await);
+    let resp = send(
+        &router,
+        "POST",
+        &format!("/invite/{invite_token}"),
+        &login_headers(&csrf_cookie),
+        &format!("username=invitee&display=Invitee&password=invite-pass-123&csrf={csrf}"),
+    )
+    .await;
+    assert!(resp.status().is_redirection(), "{}", resp.status());
+    let invitee = store.find_user("invitee").unwrap().unwrap();
+    assert!(invitee.email_verified);
+    assert_eq!(
+        store.list_groups_for_username("invitee").unwrap(),
+        vec!["staff".to_string()]
+    );
+
+    store
+        .add_required_action(invitee.id, "accept_terms")
+        .unwrap();
+    let session = crypto::random_token().unwrap();
+    store
+        .create_session(
+            invitee.id,
+            &crypto::token_hash(&session),
+            authmonkey::now(),
+            3600,
+        )
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&session));
+    let resp = send(
+        &router,
+        "GET",
+        "/account/required",
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("Accept terms of use"));
+    let csrf = hidden_csrf(&page);
+    let resp = send(
+        &router,
+        "POST",
+        "/account/required/accept-terms",
+        &[
+            ("cookie", cookie.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("csrf={csrf}"),
+    )
+    .await;
+    assert!(resp.status().is_redirection());
+    assert!(store.list_required_actions(invitee.id).unwrap().is_empty());
+}

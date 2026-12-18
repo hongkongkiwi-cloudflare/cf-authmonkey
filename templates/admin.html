@@ -96,6 +96,19 @@
   </form>
 </details>
 
+<details class="card" id="invite-user">
+  <summary><h2>Invite user</h2></summary>
+  <form method="post" action="/admin/invitations/create" class="grid-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="next" value="/admin">
+    <label for="inv_email">Email</label>
+    <input id="inv_email" type="email" name="email" maxlength="254" required>
+    <label for="inv_groups">Groups</label>
+    <input id="inv_groups" type="text" name="groups" placeholder="staff">
+    <button type="submit">Send invitation</button>
+  </form>
+</details>
+
 <section class="card" id="clients">
   <div class="section-head"><h2>OAuth clients</h2><span class="muted small">{{ client_count }} registered</span></div>
   <div class="table-wrap">

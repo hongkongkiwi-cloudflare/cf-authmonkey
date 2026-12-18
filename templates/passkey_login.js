@@ -49,7 +49,12 @@ document.getElementById("am-login").addEventListener("click", async () => {
       body: JSON.stringify(payload),
     });
     if (done.status === 200) {
-      location.href = rd;
+      let target = rd;
+      try {
+        const data = await done.json();
+        if (data && data.redirect) target = data.redirect;
+      } catch (_) {}
+      location.href = target;
       return;
     }
     status.textContent = "Sign-in failed (" + done.status + ").";

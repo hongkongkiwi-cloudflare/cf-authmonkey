@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Complete required actions{% endblock %}
+{% block content %}
+<h1>Complete required actions</h1>
+<p class="muted">Signed in as <strong>{{ username }}</strong>{% if !email.is_empty() %} · {{ email }}{% endif %}</p>
+{% if needs_password %}
+<section class="card">
+  <h2>Change your password</h2>
+  <form method="post" action="/account/password">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="current">Current password</label>
+    <input id="current" type="password" name="current" autocomplete="current-password" required>
+    <label for="new">New password</label>
+    <input id="new" type="password" name="new" autocomplete="new-password" required>
+    <button type="submit">Update password</button>
+  </form>
+</section>
+{% endif %}
+{% if needs_profile %}
+<section class="card">
+  <h2>Update your profile</h2>
+  <form method="post" action="/account/profile">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="display">Display name</label>
+    <input id="display" type="text" name="display" value="{{ display }}" maxlength="200">
+    <label for="email">Email address</label>
+    <input id="email" type="email" name="email" value="{{ email }}" maxlength="254">
+    <button type="submit">Save profile</button>
+  </form>
+</section>
+{% endif %}
+{% if needs_verify_email %}
+<section class="card">
+  <h2>Verify your email address</h2>
+  {% if email_verified %}
+  <p><span class="badge badge-ok">Verified</span></p>
+  {% else %}
+  <p class="muted">We need to verify {{ email }}. Send a verification link and open it in your browser.</p>
+  <form method="post" action="/account/verify-email">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Send verification email</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+{% if needs_mfa %}
+<section class="card">
+  <h2>Set up two-factor authentication</h2>
+  <p class="muted">Add an authenticator app or register a passkey before continuing.</p>
+  <p><a class="btn-link" href="/account/totp">Set up authenticator app</a> <a class="btn-link" href="/account/passkeys">Register a passkey</a></p>
+</section>
+{% endif %}
+{% if needs_terms %}
+<section class="card">
+  <h2>Accept terms of use</h2>
+  <form method="post" action="/account/required/accept-terms">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Accept and continue</button>
+  </form>
+</section>
+{% endif %}
+<p class="muted small"><a href="/account">Back to your account</a></p>
+{% endblock %}

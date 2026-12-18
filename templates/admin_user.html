@@ -50,10 +50,31 @@
     <input type="hidden" name="next" value="/admin/users/{{ username }}">
     <button type="submit" class="small secondary">Reset MFA</button>
   </form>
+  <form method="post" action="/admin/users/impersonate" class="inline" data-confirm="Sign in as {{ username }}? This is audited; you can stop from the account page.">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="username" value="{{ username }}">
+    <button type="submit" class="small secondary">Impersonate</button>
+  </form>
   <form method="post" action="/admin/users/delete" class="inline" data-confirm="Permanently delete {{ username }} and all credentials?">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="username" value="{{ username }}">
     <button type="submit" class="small danger">Delete user</button>
+  </form>
+</section>
+
+<section class="card" id="required-actions">
+  <h2>Required actions</h2>
+  <p class="muted small">Force onboarding steps before this user can continue after sign-in.</p>
+  <form method="post" action="/admin/users/required-actions" class="grid-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="username" value="{{ username }}">
+    <input type="hidden" name="next" value="/admin/users/{{ username }}">
+    <label class="check"><input type="checkbox" name="change_password" value="1"{% if needs_change_password %} checked{% endif %}> Change password</label>
+    <label class="check"><input type="checkbox" name="update_profile" value="1"{% if needs_update_profile %} checked{% endif %}> Update profile</label>
+    <label class="check"><input type="checkbox" name="enroll_mfa" value="1"{% if needs_enroll_mfa %} checked{% endif %}> Enroll MFA</label>
+    <label class="check"><input type="checkbox" name="verify_email" value="1"{% if needs_verify_email %} checked{% endif %}> Verify email</label>
+    <label class="check"><input type="checkbox" name="accept_terms" value="1"{% if needs_accept_terms %} checked{% endif %}> Accept terms</label>
+    <button type="submit">Save required actions</button>
   </form>
 </section>
 

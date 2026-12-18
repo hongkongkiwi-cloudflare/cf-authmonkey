@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Accept invitation{% endblock %}
+{% block content %}
+<h1>Accept your invitation</h1>
+<p class="muted">Create your account for <strong>{{ email }}</strong>.</p>
+{% if !error.is_empty() %}
+<p class="error">{{ error }}</p>
+{% endif %}
+<form method="post" action="/invite/{{ token }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="username">Username</label>
+  <input id="username" type="text" name="username" maxlength="64" required autofocus>
+  <label for="display">Display name</label>
+  <input id="display" type="text" name="display" maxlength="200">
+  <label for="password">Password</label>
+  <input id="password" type="password" name="password" minlength="8" maxlength="1024" autocomplete="new-password" required>
+  <button type="submit">Create account</button>
+</form>
+{% endblock %}

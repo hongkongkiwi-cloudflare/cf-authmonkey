@@ -6,6 +6,8 @@
 
 listen = "127.0.0.1:7272"
 database = "/var/db/authmonkey/authmonkey.db"
+# Use PostgreSQL instead of the embedded SQLite file (takes precedence):
+#database_url = "postgres://authmonkey:change-me@127.0.0.1:5432/authmonkey"
 # The public base URL of the login portal. All apps behind the gate must be
 # subdomains of cookie_domain, or sessions will not reach them.
 public_url = "https://auth.example.com"
@@ -23,6 +25,14 @@ audit_retention_days = 90
 #password_reset = true
 # Require TOTP/passkey MFA for every gated host (per-policy override below).
 #require_mfa = true
+# Password policy applied to all password-setting flows:
+password_min_length = 8
+password_require_upper = false
+password_require_lower = false
+password_require_digit = false
+password_require_symbol = false
+password_history = 3                 # reject the last N passwords; 0 disables
+hibp_check = false                   # Have I Been Pwned k-anonymity check
 
 # ---- External login providers (like Authentik "sources") ------------------
 # Secrets are read from the environment, exported by the rc script from

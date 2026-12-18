@@ -202,6 +202,7 @@ pub async fn register_finish(
         .map_err(|e| AppError::from(anyhow::anyhow!("serialize passkey: {e}")))?;
     app.store
         .add_webauthn_credential(&id_b64, user.id, &passkey_json, "passkey")?;
+    app.store.remove_required_action(user.id, "enroll_mfa")?;
     app.store
         .audit("passkey_registered", &user.username, "", &id_b64)?;
     Ok(Json(json!({ "ok": true })).into_response())
@@ -291,6 +292,7 @@ pub async fn login_start(State(app): State<Arc<App>>) -> Result<Response, AppErr
 pub async fn login_finish(
     State(app): State<Arc<App>>,
     jar: CookieJar,
+    headers: axum::http::HeaderMap,
     Json(f): Json<FinishForm>,
 ) -> Result<Response, AppError> {
     let Some(wa) = app.wa.as_ref() else {
@@ -358,8 +360,16 @@ pub async fn login_finish(
     app.store.purge_expired_sessions(now)?;
     let token = crypto::random_token()?;
     let token_hash = crypto::token_hash(&token).to_vec();
-    app.store
-        .create_session(user_id, &token_hash, now, app.cfg.session_ttl_secs as i64)?;
+    let (ip, ua) = crate::web::client_meta(&headers);
+    app.store.create_session_full(
+        user_id,
+        &token_hash,
+        now,
+        app.cfg.session_ttl_secs as i64,
+        "",
+        &ip,
+        &ua,
+    )?;
     app.store
         .audit("login_passkey", &user.username, "", &id_b64)?;
     let jar = jar.add(auth_cookie(
@@ -368,5 +378,10 @@ pub async fn login_finish(
         &crypto::hex(&token),
         app.cfg.session_ttl(),
     ));
-    Ok((jar, Json(json!({ "ok": true, "user": user.username }))).into_response())
+    let target = crate::web::post_login_target(&app, user_id, "")?;
+    let mut body = json!({ "ok": true, "user": user.username });
+    if !target.is_empty() {
+        body["redirect"] = json!(target);
+    }
+    Ok((jar, Json(body)).into_response())
 }

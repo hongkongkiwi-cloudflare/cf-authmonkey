@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::Form;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use crate::templates::{
     AdminAuditView, AdminClientView, AdminSessionView, AdminTpl, AdminUserAppView, AdminUserTpl,
     AdminUserView,
 };
-use crate::web::{App, AppError, hash_bounded, message_page, page};
+use crate::web::{App, AppError, hash_bounded, message_page, page, validate_password_async};
 
 /// Admin forms can pass a return path, but only within the admin console.
 fn safe_next(next: Option<&str>, fallback: &str) -> String {
@@ -261,6 +261,8 @@ pub async fn admin_user_page(
     let passkeys = app.store.list_webauthn_credentials(target.id)?;
     let links = app.store.list_links(target.id)?;
     let recovery_remaining = app.store.count_unused_recovery_codes(target.id)?;
+    let required_actions = app.store.list_required_actions(target.id)?;
+    let needs = |a: &str| required_actions.iter().any(|x| x == a);
     let created_at = app
         .store
         .list_users()?
@@ -291,11 +293,17 @@ pub async fn admin_user_page(
             username: &target.username,
             display: &target.display_name,
             email: &target.email,
+            email_verified: target.email_verified,
             enabled: target.enabled,
             totp_enabled: target.totp_enabled,
             recovery_remaining,
             created,
             groups: &groups,
+            needs_change_password: needs("change_password"),
+            needs_update_profile: needs("update_profile"),
+            needs_enroll_mfa: needs("enroll_mfa"),
+            needs_verify_email: needs("verify_email"),
+            needs_accept_terms: needs("accept_terms"),
             sessions: &sessions,
             apps: &apps,
             passkeys: &passkeys,
@@ -398,12 +406,8 @@ pub async fn users_create(
         ));
     };
     let password = f.password.unwrap_or_default();
-    if password.len() < 8 || password.len() > 1024 {
-        return Ok(message_page(
-            StatusCode::BAD_REQUEST,
-            "Admin",
-            "Password must be 8-1024 characters.".into(),
-        ));
+    if let Err(msg) = validate_password_async(&app, None, password.clone()).await {
+        return Ok(message_page(StatusCode::BAD_REQUEST, "Admin", msg));
     }
     let display = f.display.unwrap_or_default().trim().to_string();
     let email = f.email.unwrap_or_default().trim().to_lowercase();
@@ -535,13 +539,6 @@ pub async fn users_password(
         ));
     };
     let password = f.password.unwrap_or_default();
-    if password.len() < 8 || password.len() > 1024 {
-        return Ok(message_page(
-            StatusCode::BAD_REQUEST,
-            "Admin",
-            "Password must be 8-1024 characters.".into(),
-        ));
-    }
     let Some(user) = app.store.find_user(&username)? else {
         return Ok(message_page(
             StatusCode::NOT_FOUND,
@@ -549,6 +546,9 @@ pub async fn users_password(
             "No such user.".into(),
         ));
     };
+    if let Err(msg) = validate_password_async(&app, Some(user.id), password.clone()).await {
+        return Ok(message_page(StatusCode::BAD_REQUEST, "Admin", msg));
+    }
     let Some(hash) = hash_bounded(&app, password).await else {
         return Ok(message_page(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -556,7 +556,10 @@ pub async fn users_password(
             "The server is busy right now. Wait a moment and try again.".into(),
         ));
     };
-    app.store.set_password(&user.username, &hash)?;
+    app.store
+        .set_password_with_history(&user.username, &hash, app.cfg.password_history_limit())?;
+    app.store
+        .remove_required_action(user.id, "change_password")?;
     app.store.delete_all_sessions(user.id)?;
     app.store.revoke_all_user_tokens(user.id)?;
     app.store
@@ -1019,4 +1022,243 @@ pub async fn clients_post(
         }
     }
     Ok(admin_redirect(f.next.as_deref(), "/admin"))
+}
+
+#[derive(Deserialize)]
+pub struct ImpersonateForm {
+    pub username: Option<String>,
+    pub csrf: Option<String>,
+}
+
+pub async fn users_impersonate(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Form(f): Form<ImpersonateForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, f.csrf.as_deref()).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(username) = f.username.as_deref().and_then(clean_username) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "username is required.".into(),
+        ));
+    };
+    if username == admin.username {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "You cannot impersonate yourself.".into(),
+        ));
+    }
+    let Some(target) = app.store.find_user(&username)? else {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Admin",
+            "No such user.".into(),
+        ));
+    };
+    if !target.enabled {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "Cannot impersonate a disabled account.".into(),
+        ));
+    }
+    let Some(admin_token_hex) = jar.get(app.cfg.cookie_name()).map(|c| c.value().to_owned()) else {
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Admin",
+            "Admin session cookie missing.".into(),
+        ));
+    };
+    let raw = crate::crypto::random_token()?;
+    let now = crate::now();
+    let (ip, ua) = crate::web::client_meta(&headers);
+    app.store.create_session_full(
+        target.id,
+        &crate::crypto::token_hash(&raw),
+        now,
+        app.cfg.session_ttl_secs as i64,
+        &admin.username,
+        &ip,
+        &ua,
+    )?;
+    app.store.audit(
+        "admin_impersonation_start",
+        &admin.username,
+        &ip,
+        &target.username,
+    )?;
+    let jar = jar
+        .add(crate::web::auth_cookie(
+            &app.cfg,
+            crate::web::IMPERSONATOR_COOKIE,
+            &admin_token_hex,
+            app.cfg.session_ttl(),
+        ))
+        .add(crate::web::auth_cookie(
+            &app.cfg,
+            app.cfg.cookie_name(),
+            &crate::crypto::hex(&raw),
+            app.cfg.session_ttl(),
+        ));
+    Ok((jar, Redirect::to("/account").into_response()).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct RequiredActionsForm {
+    pub username: Option<String>,
+    pub csrf: Option<String>,
+    pub next: Option<String>,
+    pub change_password: Option<String>,
+    pub update_profile: Option<String>,
+    pub enroll_mfa: Option<String>,
+    pub accept_terms: Option<String>,
+    pub verify_email: Option<String>,
+}
+
+pub async fn users_required_actions(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<RequiredActionsForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, f.csrf.as_deref()).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(username) = f.username.as_deref().and_then(clean_username) else {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "username is required.".into(),
+        ));
+    };
+    let Some(user) = app.store.find_user(&username)? else {
+        return Ok(message_page(
+            StatusCode::NOT_FOUND,
+            "Admin",
+            "No such user.".into(),
+        ));
+    };
+    let mut actions = Vec::new();
+    for (present, name) in [
+        (f.change_password.is_some(), "change_password"),
+        (f.update_profile.is_some(), "update_profile"),
+        (f.enroll_mfa.is_some(), "enroll_mfa"),
+        (f.accept_terms.is_some(), "accept_terms"),
+        (f.verify_email.is_some(), "verify_email"),
+    ] {
+        if present {
+            actions.push(name.to_string());
+        }
+    }
+    app.store.set_required_actions(user.id, &actions)?;
+    let _ = app.store.audit(
+        "admin_required_actions_updated",
+        &admin.username,
+        "",
+        &format!("{} {:?}", user.username, actions),
+    );
+    Ok(admin_redirect(f.next.as_deref(), "/admin"))
+}
+
+#[derive(Deserialize)]
+pub struct InviteCreateForm {
+    pub email: Option<String>,
+    pub groups: Option<String>,
+    pub csrf: Option<String>,
+    pub next: Option<String>,
+}
+
+pub async fn admin_invite_post(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<InviteCreateForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, f.csrf.as_deref()).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let email = f.email.unwrap_or_default().trim().to_lowercase();
+    if email.is_empty() || email.len() > 254 || !email.contains('@') {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "A valid email address is required.".into(),
+        ));
+    }
+    let groups: Vec<String> = f
+        .groups
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(str::to_string)
+        .collect();
+    for g in &groups {
+        if !crate::config::valid_group_name(g) {
+            return Ok(message_page(
+                StatusCode::BAD_REQUEST,
+                "Admin",
+                format!("Invalid group name: {g}"),
+            ));
+        }
+    }
+    let token = crate::crypto::hex(&crate::crypto::random_token()?);
+    let hash = crate::crypto::hex(&crate::crypto::token_hash(token.as_bytes()));
+    let now = crate::now();
+    app.store.create_invitation(
+        &hash,
+        &email,
+        &groups.join(","),
+        &admin.username,
+        now,
+        7 * 86400,
+    )?;
+    let link = format!("{}/invite/{token}", app.cfg.base_url());
+    app.store.audit(
+        "admin_invitation_created",
+        &admin.username,
+        "",
+        &format!("{email} groups={}", groups.join(",")),
+    )?;
+    match app.cfg.smtp.clone() {
+        None => Ok(message_page(
+            StatusCode::OK,
+            "Invitation created",
+            format!(
+                "Email delivery is not configured. Share this invitation link with {email}: {link}"
+            ),
+        )),
+        Some(smtp_cfg) => {
+            if smtp_cfg.dev_echo.unwrap_or(false) {
+                app.store.audit("invitation_email_dev", &email, "", &link)?;
+            } else {
+                let to = email.clone();
+                let body = format!(
+                    "You have been invited to create an AuthMonkey account.\n\n{link}\n\nThis invitation expires in 7 days.\n"
+                );
+                let sent = tokio::task::spawn_blocking(move || {
+                    crate::smtp::send(&smtp_cfg, &to, "Your AuthMonkey invitation", body)
+                })
+                .await
+                .map_err(AppError::from)?;
+                if let Err(e) = sent {
+                    tracing::error!(to = %email, error = %format!("{e:#}"), "invitation email failed");
+                    return Ok(message_page(
+                        StatusCode::BAD_GATEWAY,
+                        "Invitation",
+                        format!(
+                            "The invitation was created but the email could not be sent: {e:#}. Share this link: {link}"
+                        ),
+                    ));
+                }
+            }
+            Ok(admin_redirect(f.next.as_deref(), "/admin"))
+        }
+    }
 }

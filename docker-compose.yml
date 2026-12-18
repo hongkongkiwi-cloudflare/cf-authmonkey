@@ -1,0 +1,37 @@
+services:
+  authmonkey:
+    build: .
+    image: authmonkey:local
+    restart: unless-stopped
+    ports:
+      - "7272:7272"
+    environment:
+      AUTHMONKEY_LISTEN: "0.0.0.0:7272"
+      AUTHMONKEY_PUBLIC_URL: "${AUTHMONKEY_PUBLIC_URL:-http://localhost:7272}"
+      AUTHMONKEY_DATABASE: "/var/lib/authmonkey/authmonkey.db"
+      AUTHMONKEY_LOG_FORMAT: "${AUTHMONKEY_LOG_FORMAT:-json}"
+      # Use PostgreSQL instead of the embedded SQLite file:
+      # AUTHMONKEY_DATABASE_URL: "postgres://authmonkey:change-me@postgres:5432/authmonkey"
+    volumes:
+      - authmonkey_data:/var/lib/authmonkey
+
+  # Optional PostgreSQL backend: `docker compose --profile postgres up -d`
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: authmonkey
+      POSTGRES_USER: authmonkey
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-change-me}"
+    volumes:
+      - authmonkey_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U authmonkey -d authmonkey"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  authmonkey_data:
+  authmonkey_pgdata:

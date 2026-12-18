@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -24,6 +25,7 @@ use crate::store::{SessionUser, Store, StoreError};
 use crate::templates::{HomeTpl, LoginTpl, LogoutTpl, MessageTpl, SignedOutTpl, TotpTpl};
 
 pub const CSRF_COOKIE: &str = "am_csrf";
+pub const IMPERSONATOR_COOKIE: &str = "am_impersonator";
 pub(crate) const TOTP_COOKIE: &str = "am_totp";
 const TOTP_PENDING_TTL: Duration = Duration::from_secs(300);
 pub(crate) const LOGIN_CSRF_TTL: Duration = Duration::from_secs(15 * 60);
@@ -51,11 +53,22 @@ pub struct App {
     pub wa: Option<webauthn_rs::prelude::Webauthn>,
     /// In-flight passkey ceremonies, keyed by a random token.
     pub wa_states: std::sync::Mutex<std::collections::HashMap<String, crate::passkey::WaState>>,
+    pub requests: AtomicU64,
+    pub started_at: i64,
 }
 
 pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
     let webauthn = crate::passkey::build_webauthn(&cfg)?;
     let dummy = crypto::random_token()?;
+    let pending_hex =
+        store.kv_get_or_init("cookie_hmac_key", &crypto::hex(&crypto::random_token()?))?;
+    let pending_key = crypto::unhex(&pending_hex)
+        .filter(|b| b.len() == 32)
+        .unwrap_or_else(|| {
+            crypto::random_token()
+                .map(|b| b.to_vec())
+                .unwrap_or_default()
+        });
     let app = App {
         dummy_hash: crypto::hash_password(&dummy)?,
         cfg,
@@ -66,9 +79,11 @@ pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
             .timeout_write(Duration::from_secs(10))
             .build(),
         discovery: oauth::Discovery::new(),
-        pending_key: crypto::random_token()?.to_vec(),
+        pending_key,
         wa: webauthn,
         wa_states: std::sync::Mutex::new(std::collections::HashMap::new()),
+        requests: AtomicU64::new(0),
+        started_at: crate::now(),
     };
     crate::issuer::sync_config_clients(&app.cfg, &app.store);
     Ok(app)
@@ -76,6 +91,7 @@ pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
 
 pub fn router(app: App) -> Router {
     let state = Arc::new(app);
+    let track = Arc::clone(&state);
     Router::new()
         .route("/", get(root))
         .route("/login", get(login_get).post(login_post))
@@ -136,6 +152,18 @@ pub fn router(app: App) -> Router {
         .route("/admin/users/revoke", post(crate::admin::users_revoke))
         .route("/admin/users/profile", post(crate::admin::users_profile))
         .route(
+            "/admin/users/impersonate",
+            post(crate::admin::users_impersonate),
+        )
+        .route(
+            "/admin/users/required-actions",
+            post(crate::admin::users_required_actions),
+        )
+        .route(
+            "/admin/invitations/create",
+            post(crate::admin::admin_invite_post),
+        )
+        .route(
             "/admin/users/passkey-delete",
             post(crate::admin::users_passkey_delete),
         )
@@ -151,6 +179,69 @@ pub fn router(app: App) -> Router {
             "/admin/users/{username}",
             get(crate::admin::admin_user_page),
         )
+        .route("/api/admin/v1/openapi.json", get(crate::api::openapi))
+        .route(
+            "/api/admin/v1/users",
+            get(crate::api::list_users).post(crate::api::create_user),
+        )
+        .route(
+            "/api/admin/v1/users/{username}",
+            get(crate::api::get_user)
+                .patch(crate::api::update_user)
+                .delete(crate::api::delete_user),
+        )
+        .route(
+            "/api/admin/v1/users/{username}/password",
+            post(crate::api::user_password),
+        )
+        .route(
+            "/api/admin/v1/users/{username}/mfa-reset",
+            post(crate::api::user_mfa_reset),
+        )
+        .route(
+            "/api/admin/v1/users/{username}/unlock",
+            post(crate::api::user_unlock),
+        )
+        .route(
+            "/api/admin/v1/users/{username}/sessions-revoke",
+            post(crate::api::user_revoke_sessions),
+        )
+        .route(
+            "/api/admin/v1/users/{username}/impersonate",
+            post(crate::api::user_impersonate),
+        )
+        .route("/api/admin/v1/audit", get(crate::api::audit))
+        .route("/api/admin/v1/clients", get(crate::api::list_clients))
+        .route(
+            "/api/admin/v1/clients/{id}",
+            axum::routing::delete(crate::api::delete_client),
+        )
+        .route(
+            "/api/admin/v1/clients/{id}/rotate-secret",
+            post(crate::api::rotate_client_secret),
+        )
+        .route(
+            "/api/admin/v1/webhooks",
+            get(crate::api::list_webhooks).post(crate::api::create_webhook),
+        )
+        .route(
+            "/api/admin/v1/webhooks/{id}",
+            axum::routing::delete(crate::api::delete_webhook),
+        )
+        .route(
+            "/api/admin/v1/webhooks/{id}/test",
+            post(crate::api::test_webhook),
+        )
+        .route("/api/admin/v1/keys", get(crate::api::list_keys))
+        .route("/api/admin/v1/keys/rotate", post(crate::api::rotate_keys))
+        .route(
+            "/api/admin/v1/api-tokens",
+            get(crate::api::list_api_tokens).post(crate::api::create_api_token),
+        )
+        .route(
+            "/api/admin/v1/api-tokens/{id}",
+            axum::routing::delete(crate::api::delete_api_token),
+        )
         .route("/introspect", post(crate::issuer::introspect))
         .route("/revoke", post(crate::issuer::revoke))
         .route(
@@ -158,6 +249,12 @@ pub fn router(app: App) -> Router {
             get(crate::issuer::userinfo).post(crate::issuer::userinfo),
         )
         .route("/register", post(crate::issuer::register))
+        .route(
+            "/register/{client_id}",
+            get(crate::issuer::dcr_get)
+                .put(crate::issuer::dcr_put)
+                .delete(crate::issuer::dcr_delete),
+        )
         .route(
             "/.well-known/oauth-authorization-server",
             get(crate::issuer::metadata),
@@ -194,12 +291,46 @@ pub fn router(app: App) -> Router {
             post(crate::selfservice::totp_disable),
         )
         .route(
+            "/account/totp/recovery",
+            post(crate::selfservice::totp_recovery_post),
+        )
+        .route("/account/profile", post(crate::selfservice::profile_post))
+        .route(
+            "/account/verify-email",
+            post(crate::selfservice::account_verify_email),
+        )
+        .route(
+            "/verify-email/{token}",
+            get(crate::selfservice::verify_email_get),
+        )
+        .route("/account/export", get(crate::selfservice::account_export))
+        .route(
+            "/account/delete",
+            post(crate::selfservice::account_delete_post),
+        )
+        .route("/account/required", get(crate::selfservice::required_page))
+        .route(
+            "/account/required/accept-terms",
+            post(crate::selfservice::required_accept_terms),
+        )
+        .route(
+            "/account/impersonate/stop",
+            post(crate::selfservice::impersonate_stop),
+        )
+        .route(
+            "/invite/{token}",
+            get(crate::selfservice::invite_get).post(crate::selfservice::invite_post),
+        )
+        .route(
             "/login/magic",
             get(crate::selfservice::magic_get).post(crate::selfservice::magic_post),
         )
         .route("/magic/{token}", get(crate::selfservice::magic_redeem))
         .route("/api/verify", get(verify))
         .route("/healthz", get(healthz))
+        .route("/livez", get(livez))
+        .route("/readyz", get(healthz))
+        .route("/metrics", get(metrics))
         .route("/style.css", get(style_css))
         .route("/passkey-login.js", get(passkey_login_js))
         .route("/passkeys.js", get(passkeys_js))
@@ -225,34 +356,82 @@ pub fn router(app: App) -> Router {
             StatusCode::SERVICE_UNAVAILABLE,
             Duration::from_secs(20),
         ))
+        .layer(axum::middleware::from_fn(
+            move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                let track = Arc::clone(&track);
+                async move {
+                    track.requests.fetch_add(1, Ordering::Relaxed);
+                    let rid = req
+                        .headers()
+                        .get("x-request-id")
+                        .and_then(|v| v.to_str().ok())
+                        .filter(|v| {
+                            !v.is_empty()
+                                && v.len() <= 128
+                                && v.bytes().all(|b| b.is_ascii_graphic() && b != b'"')
+                        })
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            let raw = crypto::random_token().unwrap_or_default();
+                            crypto::hex(&raw)[..16.min(raw.len() * 2)].to_string()
+                        });
+                    if let Ok(v) = HeaderValue::from_str(&rid) {
+                        req.headers_mut()
+                            .insert(HeaderName::from_static("x-request-id"), v.clone());
+                    }
+                    let mut resp = next.run(req).await;
+                    if let Ok(v) = HeaderValue::from_str(&rid) {
+                        resp.headers_mut()
+                            .insert(HeaderName::from_static("x-request-id"), v);
+                    }
+                    resp
+                }
+            },
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
 pub async fn serve(cfg: Config) -> anyhow::Result<()> {
-    let store = Arc::new(Store::open(&cfg.database)?);
+    let store = Arc::new(Store::from_config(&cfg)?);
     let app = build_app(cfg.clone(), Arc::clone(&store))?;
     let maint_store = Arc::clone(&store);
     let maint_cfg = cfg.clone();
+    let _ = crate::webhooks::init_cursor(&store);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(600));
+        let mut webhook_tick = tokio::time::interval(Duration::from_secs(10));
         loop {
-            tick.tick().await;
-            let now = crate::now();
-            if let Err(e) = maint_store.purge_expired_sessions(now) {
-                tracing::warn!(error = %format!("{e:#}"), "maintenance: purge sessions failed");
-            }
-            if let Err(e) = maint_store.purge_oauth(now) {
-                tracing::warn!(error = %format!("{e:#}"), "maintenance: purge oauth failed");
-            }
-            if let Err(e) = maint_store.purge_throttles(now - 7 * 86400) {
-                tracing::warn!(error = %format!("{e:#}"), "maintenance: purge throttles failed");
-            }
-            if maint_cfg.audit_retention_days > 0
-                && let Err(e) =
-                    maint_store.prune_audit(now - (maint_cfg.audit_retention_days * 86400) as i64)
-            {
-                tracing::warn!(error = %format!("{e:#}"), "maintenance: prune audit failed");
+            tokio::select! {
+                _ = tick.tick() => {
+                    let now = crate::now();
+                    if let Err(e) = maint_store.purge_expired_sessions(now) {
+                        tracing::warn!(error = %format!("{e:#}"), "maintenance: purge sessions failed");
+                    }
+                    if let Err(e) = maint_store.purge_oauth(now) {
+                        tracing::warn!(error = %format!("{e:#}"), "maintenance: purge oauth failed");
+                    }
+                    if let Err(e) = maint_store.purge_throttles(now - 7 * 86400) {
+                        tracing::warn!(error = %format!("{e:#}"), "maintenance: purge throttles failed");
+                    }
+                    if let Err(e) = maint_store.purge_new_state(now) {
+                        tracing::warn!(error = %format!("{e:#}"), "maintenance: purge invitations/verifications failed");
+                    }
+                    if maint_cfg.audit_retention_days > 0
+                        && let Err(e) =
+                            maint_store.prune_audit(now - (maint_cfg.audit_retention_days * 86400) as i64)
+                    {
+                        tracing::warn!(error = %format!("{e:#}"), "maintenance: prune audit failed");
+                    }
+                }
+                _ = webhook_tick.tick() => {
+                    let s = Arc::clone(&maint_store);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = crate::webhooks::dispatch_once(&s) {
+                            tracing::warn!(error = %format!("{e:#}"), "webhooks: dispatch failed");
+                        }
+                    }).await;
+                }
             }
         }
     });
@@ -695,8 +874,16 @@ async fn login_post(
             }
             let token = crypto::random_token()?;
             let token_hash = crypto::token_hash(&token).to_vec();
-            app.store
-                .create_session(id, &token_hash, now, app.cfg.session_ttl_secs as i64)?;
+            let (ip, ua) = client_meta(&headers);
+            app.store.create_session_full(
+                id,
+                &token_hash,
+                now,
+                app.cfg.session_ttl_secs as i64,
+                "",
+                &ip,
+                &ua,
+            )?;
             app.store.audit(
                 "login_success",
                 &user_auth.username,
@@ -709,7 +896,8 @@ async fn login_post(
                 &crypto::hex(&token),
                 app.cfg.session_ttl(),
             ));
-            Ok((jar, Redirect::to(&rd)).into_response())
+            let target = post_login_target(&app, id, &rd)?;
+            Ok((jar, Redirect::to(&target)).into_response())
         }
         Verify::Busy => Ok(message_page(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -835,6 +1023,37 @@ pub(crate) async fn verify_bounded(app: &App, password: String, phc: &str) -> Ve
     if ok { Verify::Pass } else { Verify::Fail }
 }
 
+/// Where a freshly authenticated user should land: required actions first.
+pub(crate) fn post_login_target(app: &App, user_id: i64, rd: &str) -> Result<String, AppError> {
+    if app.store.list_required_actions(user_id)?.is_empty() {
+        Ok(rd.to_string())
+    } else {
+        Ok("/account/required".to_string())
+    }
+}
+
+/// Client IP and user agent from proxy headers for session metadata.
+pub(crate) fn client_meta(headers: &HeaderMap) -> (String, String) {
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(64)
+        .collect();
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    (ip, ua)
+}
+
 /// Hash a new password under the same concurrency cap as verification.
 /// Returns None when all hashing slots are busy (caller answers 503).
 pub(crate) async fn hash_bounded(app: &App, password: String) -> Option<String> {
@@ -846,6 +1065,25 @@ pub(crate) async fn hash_bounded(app: &App, password: String) -> Option<String> 
     .await
     .ok()
     .flatten()
+}
+
+/// Validate a new password against format, history and optional HIBP checks.
+pub(crate) async fn validate_password_async(
+    app: &Arc<App>,
+    user_id: Option<i64>,
+    password: String,
+) -> Result<(), String> {
+    let cfg = app.cfg.clone();
+    let store = Arc::clone(&app.store);
+    tokio::task::spawn_blocking(move || {
+        let user = match user_id {
+            Some(id) => store.find_user_by_id(id).ok().flatten(),
+            None => None,
+        };
+        crate::password::validate_sync(&cfg, &store, user.as_ref(), &password)
+    })
+    .await
+    .unwrap_or_else(|_| Err("password validation failed".into()))
 }
 
 // ---- external sign-in sources ----
@@ -930,6 +1168,7 @@ pub struct CallbackQuery {
 async fn oauth_callback(
     State(app): State<Arc<App>>,
     jar: CookieJar,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<CallbackQuery>,
 ) -> Result<Response, AppError> {
@@ -1018,8 +1257,16 @@ async fn oauth_callback(
             }
             let token = crypto::random_token()?;
             let token_hash = crypto::token_hash(&token).to_vec();
-            app.store
-                .create_session(user_id, &token_hash, now, app.cfg.session_ttl_secs as i64)?;
+            let (ip, ua) = client_meta(&headers);
+            app.store.create_session_full(
+                user_id,
+                &token_hash,
+                now,
+                app.cfg.session_ttl_secs as i64,
+                "",
+                &ip,
+                &ua,
+            )?;
             app.store
                 .audit("login_oauth_success", &username, &src.id, "")?;
             let jar = jar.add(auth_cookie(
@@ -1028,7 +1275,8 @@ async fn oauth_callback(
                 &crypto::hex(&token),
                 app.cfg.session_ttl(),
             ));
-            Ok((jar, Redirect::to(rd.as_str())).into_response())
+            let target = post_login_target(&app, user_id, rd.as_str())?;
+            Ok((jar, Redirect::to(target.as_str())).into_response())
         }
         Ok(oauth::Mapped::Denied(reason)) => {
             app.store
@@ -1129,6 +1377,7 @@ async fn totp_challenge_get(
 async fn totp_challenge_post(
     State(app): State<Arc<App>>,
     jar: CookieJar,
+    headers: HeaderMap,
     Form(f): Form<TotpForm>,
 ) -> Result<Response, AppError> {
     let Some(cookie_value) = jar.get(TOTP_COOKIE).map(|c| c.value().to_owned()) else {
@@ -1170,7 +1419,7 @@ async fn totp_challenge_post(
     }
     let Some(secret) = app.store.totp_secret_for(&user.username)? else {
         // Factor was disabled mid-flight; finish the sign-in without it.
-        return finish_session(app, jar, pending, user.id, user.username).await;
+        return finish_session(app, jar, headers, pending, user.id, user.username).await;
     };
     let now = crate::now();
     let totp_key = format!("totp:{}", user.username);
@@ -1199,7 +1448,7 @@ async fn totp_challenge_post(
             "login_totp_success"
         };
         app.store.audit(event, &user.username, "", "")?;
-        return finish_session(app, jar, pending, user.id, user.username).await;
+        return finish_session(app, jar, headers, pending, user.id, user.username).await;
     }
     let _ = app.store.throttle_fail_limit(&totp_key, now, 5, 15, 900);
     pending.tries += 1;
@@ -1239,6 +1488,7 @@ async fn totp_challenge_post(
 async fn finish_session(
     app: Arc<App>,
     jar: CookieJar,
+    headers: HeaderMap,
     pending: PendingLogin,
     user_id: i64,
     username: String,
@@ -1254,8 +1504,16 @@ async fn finish_session(
     }
     let token = crypto::random_token()?;
     let token_hash = crypto::token_hash(&token).to_vec();
-    app.store
-        .create_session(user_id, &token_hash, now, app.cfg.session_ttl_secs as i64)?;
+    let (ip, ua) = client_meta(&headers);
+    app.store.create_session_full(
+        user_id,
+        &token_hash,
+        now,
+        app.cfg.session_ttl_secs as i64,
+        "",
+        &ip,
+        &ua,
+    )?;
     app.store.audit("login_success", &username, "", "mfa")?;
     let jar = jar.remove(unset_cookie(&app.cfg, TOTP_COOKIE));
     let jar = jar.add(auth_cookie(
@@ -1265,7 +1523,8 @@ async fn finish_session(
         app.cfg.session_ttl(),
     ));
     let rd = safe_rd(&pending.rd, app.cfg.cookie_domain());
-    Ok((jar, Redirect::to(rd.as_str())).into_response())
+    let target = post_login_target(&app, user_id, &rd)?;
+    Ok((jar, Redirect::to(target.as_str())).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1468,6 +1727,38 @@ fn unauthenticated(cfg: &Config, headers: &HeaderMap, fwd_host: &str) -> Respons
 async fn healthz(State(app): State<Arc<App>>) -> Result<Response, AppError> {
     app.store.ping()?;
     Ok((StatusCode::OK, "ok").into_response())
+}
+
+async fn livez() -> Response {
+    (StatusCode::OK, "ok").into_response()
+}
+
+async fn metrics(State(app): State<Arc<App>>) -> Result<Response, AppError> {
+    let now = crate::now();
+    let users = app.store.list_users()?;
+    let enabled = users.iter().filter(|u| u.enabled).count();
+    let active = app.store.count_active_sessions(now)?;
+    let body = format!(
+        "# HELP authmonkey_up Process uptime in seconds.\n# TYPE authmonkey_up gauge\nauthmonkey_up 1\n\
+# HELP authmonkey_uptime_seconds Process uptime in seconds.\n# TYPE authmonkey_uptime_seconds gauge\nauthmonkey_uptime_seconds {}\n\
+# HELP authmonkey_requests_total HTTP requests handled.\n# TYPE authmonkey_requests_total counter\nauthmonkey_requests_total {}\n\
+# HELP authmonkey_users_total Users.\n# TYPE authmonkey_users_total gauge\nauthmonkey_users_total {}\n\
+# HELP authmonkey_users_enabled Enabled users.\n# TYPE authmonkey_users_enabled gauge\nauthmonkey_users_enabled {}\n\
+# HELP authmonkey_sessions_active Active sessions.\n# TYPE authmonkey_sessions_active gauge\nauthmonkey_sessions_active {}\n",
+        (now - app.started_at).max(0),
+        app.requests.load(Ordering::Relaxed),
+        users.len(),
+        enabled,
+        active
+    );
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 async fn style_css() -> Response {

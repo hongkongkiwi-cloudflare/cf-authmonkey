@@ -2,9 +2,39 @@
 {% block title %}Your account{% endblock %}
 {% block content %}
 <h1>Your account</h1>
+{% if !impersonator.is_empty() %}
+<div class="notice">
+  <strong>Impersonating {{ username }}</strong> as admin {{ impersonator }}.
+  <form method="post" action="/account/impersonate/stop" class="inline">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit" class="secondary small">Stop impersonating</button>
+  </form>
+</div>
+{% endif %}
+{% if has_required_actions %}
+<div class="notice">
+  <a href="/account/required">You have required actions to complete before continuing.</a>
+</div>
+{% endif %}
 <p><strong>{{ username }}</strong>{% if !display.is_empty() %} · {{ display }}{% endif %}</p>
-{% if !email.is_empty() %}<p class="muted">{{ email }}</p>{% endif %}
+{% if !email.is_empty() %}<p class="muted">{{ email }}{% if email_verified %} <span class="badge badge-ok">verified</span>{% else %} <span class="badge badge-off">unverified</span>{% endif %}</p>{% endif %}
 {% if !groups.is_empty() %}<p class="muted">Groups: {% for g in groups %}{{ g }}{% if !loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+
+<h2>Profile</h2>
+<form method="post" action="/account/profile">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="display">Display name</label>
+  <input id="display" type="text" name="display" value="{{ display }}" maxlength="200">
+  <label for="email">Email address</label>
+  <input id="email" type="email" name="email" value="{{ email }}" maxlength="254">
+  <button type="submit">Save profile</button>
+</form>
+{% if !email.is_empty() && !email_verified %}
+<form method="post" action="/account/verify-email" class="inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="secondary small">Resend verification email</button>
+</form>
+{% endif %}
 
 <h2>Authorized applications</h2>
 {% if apps.is_empty() %}
@@ -82,5 +112,20 @@
   <input id="next" type="password" name="new" autocomplete="new-password" minlength="8" required>
   <button type="submit">Update password</button>
 </form>
-<p class="muted small"><a href="/logout">Sign out</a> · <a href="/account/totp">Two-factor authentication</a> · <a href="/account/passkeys">Passkeys</a>{% if is_admin %} · <a href="/admin">Admin console</a>{% endif %}</p>
+<p class="muted small"><a href="/logout">Sign out</a> · <a href="/account/totp">Two-factor authentication</a> · <a href="/account/passkeys">Passkeys</a> · <a href="/account/export">Export my data</a>{% if is_admin %} · <a href="/admin">Admin console</a>{% endif %}</p>
+
+<h2>Delete account</h2>
+<details class="card">
+  <summary>Delete this account permanently</summary>
+  <p class="muted small">This removes your profile, credentials, sessions, consents and linked identities. It cannot be undone.</p>
+  <form method="post" action="/account/delete" data-confirm="Permanently delete your account?">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label for="del_pw">Current password (leave empty for provider-only accounts)</label>
+    <input id="del_pw" type="password" name="password" autocomplete="current-password">
+    <label for="del_confirm">Type your username to confirm</label>
+    <input id="del_confirm" type="text" name="confirm" autocomplete="off">
+    <button type="submit" class="danger">Delete account</button>
+  </form>
+</details>
+<script src="/admin.js" defer></script>
 {% endblock %}

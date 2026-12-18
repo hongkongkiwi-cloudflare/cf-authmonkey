@@ -1,11 +1,15 @@
+#![allow(clippy::needless_question_mark)]
+
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+use crate::backend::{Connection, OptionalExt};
+use crate::config::Config;
 use crate::crypto;
 use crate::db;
+use crate::params;
 
 /// Failed attempts within this window count towards a lockout.
 pub const THROTTLE_WINDOW_SECS: i64 = 900;
@@ -17,7 +21,9 @@ const THROTTLE_LOCK_MAX_SECS: i64 = 900;
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("database error: {0}")]
-    Db(#[from] rusqlite::Error),
+    Db(String),
+    #[error("no rows returned")]
+    NoRows,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
     #[error("username already exists")]
@@ -33,6 +39,7 @@ pub struct UserAuth {
     pub password_hash: String,
     pub display_name: String,
     pub email: String,
+    pub email_verified: bool,
     pub enabled: bool,
     pub totp_enabled: bool,
 }
@@ -46,6 +53,9 @@ pub struct SessionUser {
     pub groups: Vec<String>,
     /// True when the account has TOTP enabled or at least one passkey.
     pub mfa_enabled: bool,
+    pub impersonator: String,
+    pub ip: String,
+    pub user_agent: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,20 +78,15 @@ fn backoff_secs_limit(fail_count: i64, threshold: i64, base: i64, max: i64) -> i
     (base * (1i64 << exp)).min(max)
 }
 
-fn is_unique_violation(e: &rusqlite::Error) -> bool {
-    matches!(
-        e,
-        rusqlite::Error::SqliteFailure(ffi, Some(_))
-            if ffi.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
-    ) || e
-        .to_string()
-        .contains("UNIQUE constraint failed: users.username")
+fn is_unique_violation(e: &StoreError) -> bool {
+    let s = e.to_string().to_lowercase();
+    s.contains("unique") || s.contains("duplicate key")
 }
 
-/// All state lives in SQLite behind one mutex. Statements are short, and the
-/// only slow work (Argon2) runs outside the lock, so blocking the executor
-/// briefly is fine at this scale. The guard is !Send, so the compiler
-/// refuses to hold it across an await point.
+/// All state lives in the selected database behind one mutex. Statements are
+/// short, and the only slow work (Argon2) runs outside the lock, so blocking
+/// the executor briefly is fine at this scale. The guard is !Send, so the
+/// compiler refuses to hold it across an await point.
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -91,6 +96,20 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(db::open(path)?),
         })
+    }
+
+    pub fn open_postgres(url: &str) -> Result<Self, StoreError> {
+        Ok(Self {
+            conn: Mutex::new(db::open_postgres(url)?),
+        })
+    }
+
+    pub fn from_config(cfg: &Config) -> Result<Self, StoreError> {
+        if let Some(url) = cfg.database_url.as_deref().filter(|u| !u.is_empty()) {
+            Self::open_postgres(url)
+        } else {
+            Self::open(&cfg.database)
+        }
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -120,12 +139,12 @@ impl Store {
             "INSERT INTO users (username, password_hash, display_name, email, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
             params![username, password_hash, display_name, email, now],
-            |r| r.get::<_, i64>(0),
+            |r| r.get::<i64>(0),
         );
         match res {
             Ok(id) => Ok(id),
             Err(e) if is_unique_violation(&e) => Err(StoreError::UsernameTaken),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 
@@ -148,7 +167,7 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, username, password_hash, display_name, email, enabled, totp_enabled
+                "SELECT id, username, password_hash, display_name, email, enabled, totp_enabled, email_verified
                  FROM users WHERE username = ?1",
                 params![username],
                 |r| {
@@ -158,8 +177,9 @@ impl Store {
                         password_hash: r.get(2)?,
                         display_name: r.get(3)?,
                         email: r.get(4)?,
-                        enabled: r.get::<_, i64>(5)? != 0,
-                        totp_enabled: r.get::<_, i64>(6)? != 0,
+                        enabled: r.get::<i64>(5)? != 0,
+                        totp_enabled: r.get::<i64>(6)? != 0,
+                        email_verified: r.get::<i64>(7)? != 0,
                     })
                 },
             )
@@ -195,7 +215,7 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, username, password_hash, display_name, email, enabled, totp_enabled
+                "SELECT id, username, password_hash, display_name, email, enabled, totp_enabled, email_verified
                  FROM users WHERE id = ?1",
                 params![id],
                 |r| {
@@ -205,8 +225,9 @@ impl Store {
                         password_hash: r.get(2)?,
                         display_name: r.get(3)?,
                         email: r.get(4)?,
-                        enabled: r.get::<_, i64>(5)? != 0,
-                        totp_enabled: r.get::<_, i64>(6)? != 0,
+                        enabled: r.get::<i64>(5)? != 0,
+                        totp_enabled: r.get::<i64>(6)? != 0,
+                        email_verified: r.get::<i64>(7)? != 0,
                     })
                 },
             )
@@ -226,7 +247,7 @@ impl Store {
                 .query_row(
                     "SELECT id FROM users WHERE username = ?1",
                     params![username],
-                    |r| r.get::<_, i64>(0),
+                    |r| r.get::<i64>(0),
                 )
                 .optional()?
         {
@@ -405,7 +426,7 @@ impl Store {
         let conn = self.conn();
         if let Some(v) = conn
             .query_row("SELECT v FROM config_kv WHERE k = ?1", params![key], |r| {
-                r.get::<_, String>(0)
+                r.get::<String>(0)
             })
             .optional()?
         {
@@ -432,12 +453,16 @@ impl Store {
         passkey_json: &str,
         label: &str,
     ) -> Result<(), StoreError> {
-        self.conn()
-            .execute(
-                "INSERT OR REPLACE INTO webauthn_credentials (id, user_id, passkey_json, label, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id_b64, user_id, passkey_json, label, crate::now()],
-            )?;
+        self.conn().execute(
+            "INSERT INTO webauthn_credentials (id, user_id, passkey_json, label, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (id) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    passkey_json = excluded.passkey_json,
+                    label = excluded.label,
+                    created_at = excluded.created_at",
+            params![id_b64, user_id, passkey_json, label, crate::now()],
+        )?;
         Ok(())
     }
 
@@ -446,12 +471,12 @@ impl Store {
         user_id: i64,
     ) -> Result<Vec<(String, String)>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let stmt = conn.prepare(
             "SELECT id, label FROM webauthn_credentials WHERE user_id = ?1 ORDER BY created_at",
         )?;
         let rows = stmt
             .query_map(params![user_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((r.get::<String>(0)?, r.get::<String>(1)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -460,7 +485,7 @@ impl Store {
     /// Full passkey JSONs for a user, for the authentication ceremony.
     pub fn webauthn_credentials_json(&self, user_id: i64) -> Result<Vec<String>, StoreError> {
         let conn = self.conn();
-        let mut stmt =
+        let stmt =
             conn.prepare("SELECT passkey_json FROM webauthn_credentials WHERE user_id = ?1")?;
         let rows = stmt
             .query_map(params![user_id], |r| r.get(0))?
@@ -530,8 +555,15 @@ impl Store {
     ) -> Result<(), StoreError> {
         let now = crate::now();
         self.conn().execute(
-            "INSERT OR REPLACE INTO email_otps (token_hash, user_id, code_hash, rd, attempts, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+            "INSERT INTO email_otps (token_hash, user_id, code_hash, rd, attempts, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
+             ON CONFLICT (token_hash) DO UPDATE SET
+                user_id = excluded.user_id,
+                code_hash = excluded.code_hash,
+                rd = excluded.rd,
+                attempts = excluded.attempts,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at",
             params![token_hash, user_id, code_hash, rd, now, now + ttl_secs],
         )?;
         Ok(())
@@ -566,7 +598,6 @@ impl Store {
             params![token_hash],
             |r| r.get(0),
         )
-        .map_err(Into::into)
     }
 
     pub fn take_email_otp(&self, token_hash: &str) -> Result<(), StoreError> {
@@ -578,13 +609,11 @@ impl Store {
     }
 
     pub fn count_email_otps(&self, user_id: i64, since: i64) -> Result<i64, StoreError> {
-        self.conn()
-            .query_row(
-                "SELECT COUNT(*) FROM email_otps WHERE user_id = ?1 AND created_at > ?2",
-                params![user_id, since],
-                |r| r.get(0),
-            )
-            .map_err(Into::into)
+        self.conn().query_row(
+            "SELECT COUNT(*) FROM email_otps WHERE user_id = ?1 AND created_at > ?2",
+            params![user_id, since],
+            |r| r.get(0),
+        )
     }
 
     pub fn purge_email_otps(&self, now: i64) -> Result<(), StoreError> {
@@ -598,7 +627,7 @@ impl Store {
     /// Recent audit events, newest first: (id, ts, event, user, remote, detail).
     pub fn list_audit(&self, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let stmt = conn.prepare(
             "SELECT id, ts, event, username, remote, detail FROM audit ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -628,7 +657,7 @@ impl Store {
 
     pub fn list_clients(&self) -> Result<Vec<Client>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let stmt = conn.prepare(
             "SELECT id, name, secret_hash, redirect_uris, scopes,
                     allow_client_credentials, allow_introspect, source
              FROM oauth_clients ORDER BY id",
@@ -647,8 +676,8 @@ impl Store {
                         .filter(|s| !s.is_empty())
                         .map(String::from)
                         .collect(),
-                    allow_client_credentials: r.get::<_, i64>(5)? != 0,
-                    allow_introspect: r.get::<_, i64>(6)? != 0,
+                    allow_client_credentials: r.get::<i64>(5)? != 0,
+                    allow_introspect: r.get::<i64>(6)? != 0,
                     source: r.get(7)?,
                 })
             })?
@@ -683,7 +712,7 @@ impl Store {
             .query_row(
                 "SELECT id FROM users WHERE username = ?1",
                 params![username],
-                |r| r.get::<_, i64>(0),
+                |r| r.get::<i64>(0),
             )
             .optional()?
         else {
@@ -704,12 +733,13 @@ impl Store {
         }
         let conn = self.conn();
         conn.execute(
-            "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
+            "INSERT INTO groups (name) VALUES (?1) ON CONFLICT (name) DO NOTHING",
             params![group],
         )?;
         conn.execute(
-            "INSERT OR IGNORE INTO user_groups (user_id, group_id)
-             SELECT u.id, g.id FROM users u, groups g WHERE u.username = ?1 AND g.name = ?2",
+            "INSERT INTO user_groups (user_id, group_id)
+             SELECT u.id, g.id FROM users u, groups g WHERE u.username = ?1 AND g.name = ?2
+             ON CONFLICT (user_id, group_id) DO NOTHING",
             params![username, group],
         )?;
         Ok(())
@@ -717,7 +747,7 @@ impl Store {
 
     pub fn list_users(&self) -> Result<Vec<UserRow>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let stmt = conn.prepare(
             "SELECT username, display_name, email, enabled, totp_enabled,
                     EXISTS(SELECT 1 FROM webauthn_credentials w WHERE w.user_id = users.id),
                     created_at
@@ -727,13 +757,13 @@ impl Store {
         let mut it = stmt.query([])?;
         while let Some(r) = it.next()? {
             base.push((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)? != 0,
-                r.get::<_, i64>(4)? != 0,
-                r.get::<_, i64>(5)? != 0,
-                r.get::<_, i64>(6)?,
+                r.get::<String>(0)?,
+                r.get::<String>(1)?,
+                r.get::<String>(2)?,
+                r.get::<i64>(3)? != 0,
+                r.get::<i64>(4)? != 0,
+                r.get::<i64>(5)? != 0,
+                r.get::<i64>(6)?,
             ));
         }
         drop(it);
@@ -742,7 +772,7 @@ impl Store {
         for (username, display_name, email, enabled, totp_enabled, has_passkey, created_at) in base
         {
             let mut groups = Vec::new();
-            let mut g = conn.prepare(
+            let g = conn.prepare(
                 "SELECT g.name FROM user_groups ug
                  JOIN groups g ON g.id = ug.group_id
                  JOIN users u ON u.id = ug.user_id
@@ -750,7 +780,7 @@ impl Store {
             )?;
             let mut git = g.query(params![username])?;
             while let Some(gr) = git.next()? {
-                groups.push(gr.get::<_, String>(0)?);
+                groups.push(gr.get::<String>(0)?);
             }
             rows.push(UserRow {
                 username,
@@ -768,7 +798,7 @@ impl Store {
 
     pub fn list_groups_for_username(&self, username: &str) -> Result<Vec<String>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let stmt = conn.prepare(
             "SELECT g.name FROM user_groups ug
              JOIN groups g ON g.id = ug.group_id
              JOIN users u ON u.id = ug.user_id
@@ -777,14 +807,14 @@ impl Store {
         let mut rows = Vec::new();
         let mut it = stmt.query(params![username])?;
         while let Some(r) = it.next()? {
-            rows.push(r.get::<_, String>(0)?);
+            rows.push(r.get::<String>(0)?);
         }
         Ok(rows)
     }
 
     pub fn list_user_audit(&self, username: &str, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let stmt = conn.prepare(
             "SELECT id, ts, event, username, remote, detail FROM audit
              WHERE username = ?1 OR detail = ?1 OR detail LIKE ?2
              ORDER BY id DESC LIMIT ?3",
@@ -822,11 +852,34 @@ impl Store {
         now: i64,
         ttl_secs: i64,
     ) -> Result<String, StoreError> {
+        self.create_session_full(user_id, token_hash, now, ttl_secs, "", "", "")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_full(
+        &self,
+        user_id: i64,
+        token_hash: &[u8],
+        now: i64,
+        ttl_secs: i64,
+        impersonator: &str,
+        ip: &str,
+        user_agent: &str,
+    ) -> Result<String, StoreError> {
         let csrf = crypto::hex(&crypto::random_token()?);
         self.conn().execute(
-            "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?4)",
-            params![token_hash.to_vec(), user_id, csrf, now, now + ttl_secs],
+            "INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at, last_seen_at, impersonator, ip, user_agent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?6, ?7, ?8)",
+            params![
+                token_hash.to_vec(),
+                user_id,
+                csrf,
+                now,
+                now + ttl_secs,
+                impersonator,
+                ip,
+                user_agent
+            ],
         )?;
         Ok(csrf)
     }
@@ -853,14 +906,15 @@ impl Store {
         let row = conn
             .query_row(
                 "SELECT u.id, u.username, u.display_name, u.email, u.totp_enabled,
-                        EXISTS(SELECT 1 FROM webauthn_credentials w WHERE w.user_id = u.id)
+                        EXISTS(SELECT 1 FROM webauthn_credentials w WHERE w.user_id = u.id),
+                        s.impersonator, s.ip, s.user_agent
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.enabled = 1
                    AND (?3 = 0 OR s.last_seen_at > ?2 - ?3)",
                 params![token_hash.to_vec(), now, idle_secs],
                 |r| {
-                    let totp: bool = r.get::<_, i64>(4)? != 0;
-                    let passkey: bool = r.get::<_, i64>(5)? != 0;
+                    let totp: bool = r.get::<i64>(4)? != 0;
+                    let passkey: bool = r.get::<i64>(5)? != 0;
                     Ok(SessionUser {
                         id: r.get(0)?,
                         username: r.get(1)?,
@@ -868,6 +922,9 @@ impl Store {
                         email: r.get(3)?,
                         groups: Vec::new(),
                         mfa_enabled: totp || passkey,
+                        impersonator: r.get(6)?,
+                        ip: r.get(7)?,
+                        user_agent: r.get(8)?,
                     })
                 },
             )
@@ -875,14 +932,14 @@ impl Store {
         let Some(mut user) = row else {
             return Ok(None);
         };
-        let mut g = conn.prepare(
+        let g = conn.prepare(
             "SELECT g.name FROM user_groups ug
              JOIN groups g ON g.id = ug.group_id
              WHERE ug.user_id = ?1 ORDER BY g.name",
         )?;
         let mut git = g.query(params![user.id])?;
         while let Some(gr) = git.next()? {
-            user.groups.push(gr.get::<_, String>(0)?);
+            user.groups.push(gr.get::<String>(0)?);
         }
         Ok(Some(user))
     }
@@ -944,8 +1001,9 @@ impl Store {
         email: &str,
     ) -> Result<(), StoreError> {
         self.conn().execute(
-            "INSERT OR IGNORE INTO linked_accounts (source, subject, user_id, email, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO linked_accounts (source, subject, user_id, email, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (source, subject) DO NOTHING",
             params![source, subject, user_id, email, crate::now()],
         )?;
         Ok(())
@@ -969,7 +1027,7 @@ impl Store {
             .query_row(
                 "SELECT id, enabled FROM users WHERE lower(email) = lower(?1)",
                 params![email],
-                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+                |r| Ok((r.get(0)?, r.get::<i64>(1)? != 0)),
             )
             .optional()?)
     }
@@ -991,12 +1049,12 @@ impl Store {
             "INSERT INTO users (username, password_hash, display_name, email, created_at, updated_at)
              VALUES (?1, '', ?2, ?3, ?4, ?4) RETURNING id",
             params![username, display_name, email, now],
-            |r| r.get::<_, i64>(0),
+            |r| r.get::<i64>(0),
         );
         match res {
             Ok(id) => Ok(id),
             Err(e) if is_unique_violation(&e) => Err(StoreError::UsernameTaken),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 
@@ -1233,8 +1291,8 @@ impl Store {
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                             .collect(),
-                        allow_client_credentials: r.get::<_, i64>(5)? != 0,
-                        allow_introspect: r.get::<_, i64>(6)? != 0,
+                        allow_client_credentials: r.get::<i64>(5)? != 0,
+                        allow_introspect: r.get::<i64>(6)? != 0,
                         source: r.get(7)?,
                     })
                 },
@@ -1288,7 +1346,7 @@ impl Store {
 
     pub fn list_consents(&self, user_id: i64) -> Result<Vec<(String, String, String)>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let stmt = conn.prepare(
             "SELECT c.client_id, cl.name, c.scopes FROM consents c
              JOIN oauth_clients cl ON cl.id = c.client_id
              WHERE c.user_id = ?1 ORDER BY c.created_at",
@@ -1303,7 +1361,7 @@ impl Store {
 
     pub fn list_links(&self, user_id: i64) -> Result<Vec<(String, String)>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
+        let stmt = conn.prepare(
             "SELECT source, email FROM linked_accounts WHERE user_id = ?1 ORDER BY source",
         )?;
         let mut rows = Vec::new();
@@ -1626,24 +1684,40 @@ impl Store {
         user_id: i64,
     ) -> Result<Vec<(String, i64, i64, i64)>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT substr(hex(token_hash), 1, 12), created_at, last_seen_at, expires_at
+        let stmt = conn.prepare(
+            "SELECT token_hash, created_at, last_seen_at, expires_at
              FROM sessions WHERE user_id = ?1 ORDER BY last_seen_at DESC",
         )?;
         let mut rows = Vec::new();
         let mut it = stmt.query(params![user_id])?;
         while let Some(r) = it.next()? {
-            rows.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+            let hash: Vec<u8> = r.get(0)?;
+            let prefix = crypto::hex(&hash)[..12.min(hash.len() * 2)].to_string();
+            rows.push((prefix, r.get(1)?, r.get(2)?, r.get(3)?));
         }
         Ok(rows)
     }
 
     pub fn delete_session_by_prefix(&self, user_id: i64, prefix: &str) -> Result<bool, StoreError> {
-        let n = self.conn().execute(
-            "DELETE FROM sessions WHERE user_id = ?1 AND substr(hex(token_hash), 1, 12) = ?2",
-            params![user_id, prefix],
-        )?;
-        Ok(n > 0)
+        let conn = self.conn();
+        let stmt = conn.prepare("SELECT token_hash FROM sessions WHERE user_id = ?1")?;
+        let mut to_delete = Vec::new();
+        let mut it = stmt.query(params![user_id])?;
+        while let Some(r) = it.next()? {
+            let hash: Vec<u8> = r.get(0)?;
+            if crypto::hex(&hash).starts_with(prefix) {
+                to_delete.push(hash);
+            }
+        }
+        let mut deleted = false;
+        for hash in to_delete {
+            let n = conn.execute(
+                "DELETE FROM sessions WHERE user_id = ?1 AND token_hash = ?2",
+                params![user_id, hash],
+            )?;
+            deleted = deleted || n > 0;
+        }
+        Ok(deleted)
     }
 
     pub fn delete_other_sessions(&self, user_id: i64, keep_hash: &[u8]) -> Result<(), StoreError> {
@@ -1692,19 +1766,631 @@ impl Store {
             .optional()?)
     }
 
-    /// Consistent online backup (SQLite backup API) — safe to run while the
-    /// service is live. `dest` must not be an existing database file.
-    pub fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
-        let mut dst = Connection::open(dest)?;
-        use rusqlite::backup::Backup;
-        let src = self.conn();
-        Backup::new(&src, &mut dst)?.run_to_completion(
-            64,
-            std::time::Duration::from_millis(20),
-            None,
+    // ---- admin API tokens ----
+
+    pub fn create_api_token(
+        &self,
+        name: &str,
+        scopes: &str,
+        created_by: &str,
+        expires_at: i64,
+    ) -> Result<(i64, String), StoreError> {
+        let token = format!("amt_{}", crypto::hex(&crypto::random_token()?));
+        let hash = crypto::hex(&crypto::token_hash(token.as_bytes()));
+        let now = crate::now();
+        let id = self.conn().query_row(
+            "INSERT INTO api_tokens (name, token_hash, scopes, created_by, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+            params![name, hash, scopes, created_by, now, expires_at],
+            |r| r.get::<i64>(0),
+        )?;
+        Ok((id, token))
+    }
+
+    pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenRow>, StoreError> {
+        let conn = self.conn();
+        let stmt = conn.prepare(
+            "SELECT id, name, scopes, created_by, created_at, expires_at, last_used_at
+             FROM api_tokens ORDER BY id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ApiTokenRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    scopes: r.get(2)?,
+                    created_by: r.get(3)?,
+                    created_at: r.get(4)?,
+                    expires_at: r.get(5)?,
+                    last_used_at: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_api_token(&self, id: i64) -> Result<bool, StoreError> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM api_tokens WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    pub fn find_api_token(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<ApiTokenRow>, StoreError> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "SELECT id, name, scopes, created_by, created_at, expires_at, last_used_at
+                 FROM api_tokens
+                 WHERE token_hash = ?1 AND (expires_at = 0 OR expires_at > ?2)",
+                params![token_hash, now],
+                |r| {
+                    Ok(ApiTokenRow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        scopes: r.get(2)?,
+                        created_by: r.get(3)?,
+                        created_at: r.get(4)?,
+                        expires_at: r.get(5)?,
+                        last_used_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        if row.is_some() {
+            conn.execute(
+                "UPDATE api_tokens SET last_used_at = ?2 WHERE token_hash = ?1",
+                params![token_hash, now],
+            )?;
+        }
+        Ok(row)
+    }
+
+    // ---- JWT signing keys ----
+
+    pub fn list_jwt_keys(&self) -> Result<Vec<JwtKeyRow>, StoreError> {
+        let conn = self.conn();
+        let stmt = conn.prepare(
+            "SELECT kid, seed, created_at, retired_at FROM jwt_keys ORDER BY created_at DESC, kid",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(JwtKeyRow {
+                    kid: r.get(0)?,
+                    seed: r.get(1)?,
+                    created_at: r.get(2)?,
+                    retired_at: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_jwt_key(&self, kid: &str, seed: &str, created_at: i64) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO jwt_keys (kid, seed, created_at, retired_at)
+             VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT (kid) DO NOTHING",
+            params![kid, seed, created_at],
         )?;
         Ok(())
     }
+
+    pub fn retire_jwt_keys(&self, now: i64) -> Result<(), StoreError> {
+        self.conn().execute(
+            "UPDATE jwt_keys SET retired_at = ?1 WHERE retired_at = 0",
+            params![now],
+        )?;
+        Ok(())
+    }
+
+    // ---- webhooks ----
+
+    pub fn create_webhook(
+        &self,
+        name: &str,
+        url: &str,
+        secret: &str,
+        events: &str,
+        enabled: bool,
+    ) -> Result<i64, StoreError> {
+        let now = crate::now();
+        Ok(self.conn().query_row(
+            "INSERT INTO webhooks (name, url, secret, events, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+            params![name, url, secret, events, enabled as i64, now],
+            |r| r.get::<i64>(0),
+        )?)
+    }
+
+    pub fn list_webhooks(&self) -> Result<Vec<WebhookRow>, StoreError> {
+        let conn = self.conn();
+        let stmt = conn.prepare(
+            "SELECT id, name, url, secret, events, enabled, created_at FROM webhooks ORDER BY id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WebhookRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    url: r.get(2)?,
+                    secret: r.get(3)?,
+                    events: r.get(4)?,
+                    enabled: r.get::<i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_webhook(&self, id: i64) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM webhook_deliveries WHERE webhook_id = ?1",
+            params![id],
+        )?;
+        Ok(conn.execute("DELETE FROM webhooks WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn set_webhook_enabled(&self, id: i64, enabled: bool) -> Result<bool, StoreError> {
+        Ok(self.conn().execute(
+            "UPDATE webhooks SET enabled = ?2 WHERE id = ?1",
+            params![id, enabled as i64],
+        )? > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_webhook_delivery(
+        &self,
+        webhook_id: i64,
+        event: &str,
+        event_id: i64,
+        status_code: i64,
+        error: &str,
+        attempts: i64,
+        delivered_at: i64,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO webhook_deliveries
+                (webhook_id, event, event_id, status_code, error, attempts, created_at, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                webhook_id,
+                event,
+                event_id,
+                status_code,
+                error,
+                attempts,
+                crate::now(),
+                delivered_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_webhook_deliveries(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<WebhookDeliveryRow>, StoreError> {
+        let conn = self.conn();
+        let stmt = conn.prepare(
+            "SELECT id, webhook_id, event, event_id, status_code, error, attempts, created_at, delivered_at
+             FROM webhook_deliveries ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(WebhookDeliveryRow {
+                    id: r.get(0)?,
+                    webhook_id: r.get(1)?,
+                    event: r.get(2)?,
+                    event_id: r.get(3)?,
+                    status_code: r.get(4)?,
+                    error: r.get(5)?,
+                    attempts: r.get(6)?,
+                    created_at: r.get(7)?,
+                    delivered_at: r.get(8)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn max_audit_id(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn()
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM audit", [], |r| r.get(0))?)
+    }
+
+    pub fn set_client_secret(
+        &self,
+        client_id: &str,
+        secret_hash: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn().execute(
+            "UPDATE oauth_clients SET secret_hash = ?2 WHERE id = ?1",
+            params![client_id, secret_hash],
+        )? > 0)
+    }
+
+    pub fn audit_after(&self, after_id: i64, limit: i64) -> Result<Vec<AuditRow>, StoreError> {
+        let conn = self.conn();
+        let stmt = conn.prepare(
+            "SELECT id, ts, event, username, remote, detail FROM audit
+             WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![after_id, limit], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // ---- invitations / email verification ----
+
+    pub fn create_invitation(
+        &self,
+        token_hash: &str,
+        email: &str,
+        groups: &str,
+        invited_by: &str,
+        now: i64,
+        ttl_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO invitations (token_hash, email, groups, invited_by, created_at, expires_at, used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![token_hash, email, groups, invited_by, now, now + ttl_secs],
+        )?;
+        Ok(())
+    }
+
+    pub fn peek_invitation(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT email, groups FROM invitations
+                 WHERE token_hash = ?1 AND used_at = 0 AND expires_at > ?2",
+                params![token_hash, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn consume_invitation(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "UPDATE invitations SET used_at = ?2
+                 WHERE token_hash = ?1 AND used_at = 0 AND expires_at > ?2
+                 RETURNING email, groups",
+                params![token_hash, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn list_invitations(&self) -> Result<Vec<InvitationRow>, StoreError> {
+        let conn = self.conn();
+        let stmt = conn.prepare(
+            "SELECT id, email, groups, invited_by, created_at, expires_at, used_at
+             FROM invitations ORDER BY id DESC LIMIT 200",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(InvitationRow {
+                    id: r.get(0)?,
+                    email: r.get(1)?,
+                    groups: r.get(2)?,
+                    invited_by: r.get(3)?,
+                    created_at: r.get(4)?,
+                    expires_at: r.get(5)?,
+                    used_at: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_invitation(&self, id: i64) -> Result<bool, StoreError> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM invitations WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    pub fn put_email_verification(
+        &self,
+        token_hash: &str,
+        user_id: i64,
+        email: &str,
+        now: i64,
+        ttl_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO email_verifications (token_hash, user_id, email, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (token_hash) DO NOTHING",
+            params![token_hash, user_id, email, now, now + ttl_secs],
+        )?;
+        Ok(())
+    }
+
+    pub fn consume_email_verification(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<(i64, String)>, StoreError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "DELETE FROM email_verifications
+                 WHERE token_hash = ?1 AND expires_at > ?2
+                 RETURNING user_id, email",
+                params![token_hash, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn set_email_verified(&self, username: &str, verified: bool) -> Result<bool, StoreError> {
+        Ok(self.conn().execute(
+            "UPDATE users SET email_verified = ?2, updated_at = ?3 WHERE username = ?1",
+            params![username, verified as i64, crate::now()],
+        )? > 0)
+    }
+
+    // ---- required actions ----
+
+    pub fn list_required_actions(&self, user_id: i64) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn();
+        let stmt =
+            conn.prepare("SELECT action FROM required_actions WHERE user_id = ?1 ORDER BY action")?;
+        let rows = stmt
+            .query_map(params![user_id], |r| r.get::<String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_required_action(&self, user_id: i64, action: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO required_actions (user_id, action, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (user_id, action) DO NOTHING",
+            params![user_id, action, crate::now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_required_action(&self, user_id: i64, action: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "DELETE FROM required_actions WHERE user_id = ?1 AND action = ?2",
+            params![user_id, action],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_required_actions(&self, user_id: i64, actions: &[String]) -> Result<(), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM required_actions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        let now = crate::now();
+        for action in actions {
+            tx.execute(
+                "INSERT INTO required_actions (user_id, action, created_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (user_id, action) DO NOTHING",
+                params![user_id, action, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- password history ----
+
+    pub fn password_history_hashes(
+        &self,
+        user_id: i64,
+        limit: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn();
+        let stmt = conn.prepare(
+            "SELECT password_hash FROM password_history
+             WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id, limit], |r| r.get::<String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn record_password_history(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+        keep: i64,
+    ) -> Result<(), StoreError> {
+        if keep <= 0 {
+            return Ok(());
+        }
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO password_history (user_id, password_hash, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![user_id, password_hash, crate::now()],
+        )?;
+        conn.execute(
+            "DELETE FROM password_history
+             WHERE user_id = ?1 AND id NOT IN (
+                SELECT id FROM password_history WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2
+             )",
+            params![user_id, keep],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_password_with_history(
+        &self,
+        username: &str,
+        new_hash: &str,
+        keep: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn();
+        let Some((id, old_hash)) = conn
+            .query_row(
+                "SELECT id, password_hash FROM users WHERE username = ?1",
+                params![username],
+                |r| Ok((r.get::<i64>(0)?, r.get::<String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        conn.execute(
+            "UPDATE users SET password_hash = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, new_hash, crate::now()],
+        )?;
+        if !old_hash.is_empty() && keep > 0 {
+            conn.execute(
+                "INSERT INTO password_history (user_id, password_hash, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![id, old_hash, crate::now()],
+            )?;
+            conn.execute(
+                "DELETE FROM password_history
+                 WHERE user_id = ?1 AND id NOT IN (
+                    SELECT id FROM password_history WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2
+                 )",
+                params![id, keep],
+            )?;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    pub fn list_user_sessions_meta(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<(String, i64, i64, i64, String, String, String)>, StoreError> {
+        let conn = self.conn();
+        let stmt = conn.prepare(
+            "SELECT token_hash, created_at, last_seen_at, expires_at, ip, user_agent, impersonator
+             FROM sessions WHERE user_id = ?1 ORDER BY last_seen_at DESC",
+        )?;
+        let mut rows = Vec::new();
+        let mut it = stmt.query(params![user_id])?;
+        while let Some(r) = it.next()? {
+            let hash: Vec<u8> = r.get(0)?;
+            let prefix = crypto::hex(&hash)[..12.min(hash.len() * 2)].to_string();
+            rows.push((
+                prefix,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ));
+        }
+        Ok(rows)
+    }
+
+    pub fn purge_new_state(&self, now: i64) -> Result<(), StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM email_verifications WHERE expires_at < ?1",
+            params![now],
+        )?;
+        conn.execute(
+            "DELETE FROM invitations WHERE expires_at < ?1 OR used_at > 0",
+            params![now],
+        )?;
+        Ok(())
+    }
+
+    /// Consistent online backup (SQLite backup API) — safe to run while the
+    /// service is live. `dest` must not be an existing database file.
+    /// PostgreSQL deployments should use `pg_dump` instead.
+    pub fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
+        self.conn().backup_to(dest)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiTokenRow {
+    pub id: i64,
+    pub name: String,
+    pub scopes: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_used_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct JwtKeyRow {
+    pub kid: String,
+    pub seed: String,
+    pub created_at: i64,
+    pub retired_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookRow {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub secret: String,
+    pub events: String,
+    pub enabled: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WebhookDeliveryRow {
+    pub id: i64,
+    pub webhook_id: i64,
+    pub event: String,
+    pub event_id: i64,
+    pub status_code: i64,
+    pub error: String,
+    pub attempts: i64,
+    pub created_at: i64,
+    pub delivered_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InvitationRow {
+    pub id: i64,
+    pub email: String,
+    pub groups: String,
+    pub invited_by: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub used_at: i64,
 }
 
 /// A registered OAuth client (config-pinned or dynamically registered).

@@ -99,12 +99,41 @@ pub struct AccountTpl<'a> {
     pub username: &'a str,
     pub display: &'a str,
     pub email: &'a str,
+    pub email_verified: bool,
     pub groups: &'a [String],
     pub sessions: &'a [SessView<'a>],
     pub apps: &'a [AppView<'a>],
     pub links: &'a [LinkView<'a>],
     pub csrf: &'a str,
     pub is_admin: bool,
+    pub impersonator: &'a str,
+    pub has_required_actions: bool,
+}
+
+/// Invitation acceptance form.
+#[derive(Template)]
+#[template(path = "invite.html")]
+pub struct InviteTpl<'a> {
+    pub csrf: &'a str,
+    pub token: &'a str,
+    pub email: &'a str,
+    pub error: &'a str,
+}
+
+/// Pending required actions page.
+#[derive(Template)]
+#[template(path = "required.html")]
+pub struct RequiredTpl<'a> {
+    pub username: &'a str,
+    pub display: &'a str,
+    pub email: &'a str,
+    pub email_verified: bool,
+    pub csrf: &'a str,
+    pub needs_password: bool,
+    pub needs_profile: bool,
+    pub needs_mfa: bool,
+    pub needs_terms: bool,
+    pub needs_verify_email: bool,
 }
 
 #[derive(Template)]
@@ -221,11 +250,17 @@ pub struct AdminUserTpl<'a> {
     pub username: &'a str,
     pub display: &'a str,
     pub email: &'a str,
+    pub email_verified: bool,
     pub enabled: bool,
     pub totp_enabled: bool,
     pub recovery_remaining: i64,
     pub created: String,
     pub groups: &'a [String],
+    pub needs_change_password: bool,
+    pub needs_update_profile: bool,
+    pub needs_enroll_mfa: bool,
+    pub needs_verify_email: bool,
+    pub needs_accept_terms: bool,
     pub sessions: &'a [AdminSessionView],
     pub apps: &'a [AdminUserAppView],
     pub passkeys: &'a [(String, String)],

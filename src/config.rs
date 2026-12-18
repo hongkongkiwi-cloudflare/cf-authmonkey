@@ -58,6 +58,22 @@ pub struct Config {
     pub password_reset: Option<bool>,
     /// Require a second factor (TOTP or passkey) for forward-auth access.
     pub require_mfa: Option<bool>,
+    /// Minimum password length (default 8).
+    #[serde(default = "default_password_min_length")]
+    pub password_min_length: u64,
+    /// Require at least one uppercase letter.
+    pub password_require_upper: Option<bool>,
+    /// Require at least one lowercase letter.
+    pub password_require_lower: Option<bool>,
+    /// Require at least one digit.
+    pub password_require_digit: Option<bool>,
+    /// Require at least one symbol.
+    pub password_require_symbol: Option<bool>,
+    /// Number of previous passwords to reject on change (0 disables).
+    #[serde(default = "default_password_history")]
+    pub password_history: u64,
+    /// Check new passwords against the Have I Been Pwned k-anonymity API.
+    pub hibp_check: Option<bool>,
 }
 
 fn is_slug(s: &str) -> bool {
@@ -73,6 +89,14 @@ fn default_audit_retention() -> u64 {
 
 fn default_session_idle() -> u64 {
     2 * 3600
+}
+
+fn default_password_min_length() -> u64 {
+    8
+}
+
+fn default_password_history() -> u64 {
+    3
 }
 
 /// A statically registered OAuth/OIDC client: one of our MCP servers, a CLI
@@ -163,6 +187,13 @@ impl Default for Config {
             email_otp: None,
             password_reset: None,
             require_mfa: None,
+            password_min_length: default_password_min_length(),
+            password_require_upper: None,
+            password_require_lower: None,
+            password_require_digit: None,
+            password_require_symbol: None,
+            password_history: default_password_history(),
+            hibp_check: None,
         }
     }
 }
@@ -195,6 +226,12 @@ impl Config {
         }
         if self.session_idle_secs != 0 && self.session_idle_secs < 60 {
             anyhow::bail!("session_idle_secs must be 0 (disabled) or at least 60");
+        }
+        if !(8..=1024).contains(&self.password_min_length) {
+            anyhow::bail!("password_min_length must be between 8 and 1024");
+        }
+        if self.password_history > 50 {
+            anyhow::bail!("password_history must be at most 50");
         }
         if let Some(domain) = &self.cookie_domain {
             let d = domain.to_ascii_lowercase();
@@ -393,6 +430,14 @@ impl Config {
 
     pub fn mfa_required(&self) -> bool {
         self.require_mfa.unwrap_or(false)
+    }
+
+    pub fn password_history_limit(&self) -> i64 {
+        self.password_history as i64
+    }
+
+    pub fn hibp_enabled(&self) -> bool {
+        self.hibp_check.unwrap_or(false)
     }
 }
 

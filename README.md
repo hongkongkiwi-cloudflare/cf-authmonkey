@@ -43,6 +43,18 @@ TOTP 2FA and WebAuthn passkeys) — along with the
 [os-authmonkey plugin](#opnsense-plugin) in [`plugin/`](plugin/) that wraps
 the service in OPNsense GUI pages. SAML is out of scope by design.
 
+Current storage/operations additions: SQLite (default) or PostgreSQL
+(`database_url`), admin REST API (`/api/admin/v1`, OpenAPI at
+`/api/admin/v1/openapi.json`) with Bearer API tokens, multi-key JWT signing
+rotation (`authmonkey key rotate`, JWKS graceful overlap), signed webhook
+events with retry/delivery logs, invitations and required-action onboarding,
+audited user impersonation, configurable password policy/password history/HIBP
+checks, email verification, self-service profile edit/export/account deletion,
+recovery-code regeneration, request IDs, Prometheus `/metrics`, `/livez`,
+`/readyz`, optional JSON logs (`AUTHMONKEY_LOG_FORMAT=json`), and Docker /
+Compose packaging (`Dockerfile`, `docker-compose.yml`, optional PostgreSQL
+profile).
+
 ## Why this shape
 
 Upstream OPNsense plugin rules require plugins to integrate an existing
@@ -68,15 +80,19 @@ come later through core's SSO provider hook.
 ```
 src/main.rs         CLI entry point (tracing init, dispatch)
 src/lib.rs          library module exports and clock helper
-src/cli.rs          serve, check, backup, user add/passwd/enable/rm/list
+src/cli.rs          serve, check, backup, user/key/token management
 src/config.rs       TOML + AUTHMONKEY_* env config, validation
-src/db.rs           SQLite open, PRAGMAs, migrations (PRAGMA user_version)
-src/store.rs        users, groups, sessions, throttles, audit, OAuth/magic-link storage (one Mutex<Connection>)
+src/db.rs           portable schema migrations (SQLite + PostgreSQL)
+src/backend.rs      SQLite/PostgreSQL connection abstraction
+src/store.rs        users, groups, sessions, throttles, audit, API tokens, webhooks, invitations
+src/api.rs          Admin REST API + OpenAPI document (Bearer API tokens)
+src/password.rs     password policy, history check, HIBP k-anonymity lookup
+src/webhooks.rs     signed webhook dispatcher with delivery logs
 src/crypto.rs       Argon2id hashing, token generation, SHA-256 token digests
 src/web.rs          axum router, forward-auth verify, login/logout, OAuth source callbacks
 src/oauth.rs        external login providers (Google, GitHub, OIDC discovery)
-src/issuer.rs       OAuth 2.1 / OIDC authorization server (/authorize, /token, /register, /introspect, /revoke)
-src/selfservice.rs  /account self-service portal and magic-link sign-in
+src/issuer.rs       OAuth 2.1 / OIDC authorization server, JWKS rotation, RFC 7592 DCR management
+src/selfservice.rs  /account self-service, invitations, required actions, impersonation stop
 src/smtp.rs         SMTP mail delivery (plain, STARTTLS, TLS, dev_echo)
 src/templates.rs    askama template view models
 templates/          askama HTML pages + stylesheet
