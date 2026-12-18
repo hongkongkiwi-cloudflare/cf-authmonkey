@@ -23,13 +23,13 @@ directory to `www/authmonkey` (the root Makefile expects `../../Mk/plugins.mk`).
 ## Install on OPNsense
 
 The `v0.4.2` release ships `os-authmonkey-0.4.2.pkg` on
-[GitHub Releases](https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/releases/latest):
+[GitHub Releases](https://github.com/hongkongkiwi-selfhosted/opnsense-os-authmonkey/releases/latest):
 
 ```sh
 pkg add -f os-authmonkey-0.4.2.pkg
 ```
 
-It is also listed in the [`opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages)
+It is also listed in the [`opnsense-packages`](https://github.com/hongkongkiwi-selfhosted/opnsense-packages)
 manifest; after the catalog rebuild install with `pkg install os-authmonkey`.
 See the main [README](../README.md#distribution-and-current-install-status) for
 the full source-build and manual-deploy notes.

@@ -14,6 +14,8 @@ pub struct Config {
     pub listen: String,
     /// SQLite database file (created and migrated on startup).
     pub database: PathBuf,
+    /// PostgreSQL connection URL. When set, overrides `database`.
+    pub database_url: Option<String>,
     /// Public base URL of the login portal, e.g. https://auth.example.com
     pub public_url: String,
     /// Parent domain shared by the portal and every app behind the gate.
@@ -144,6 +146,7 @@ impl Default for Config {
         Self {
             listen: "127.0.0.1:7272".into(),
             database: PathBuf::from("authmonkey.db"),
+            database_url: None,
             public_url: "http://127.0.0.1:7272".into(),
             cookie_domain: None,
             session_ttl_secs: 12 * 3600,
@@ -202,6 +205,12 @@ impl Config {
         }
         if !self.listen.contains(':') {
             anyhow::bail!("listen must be host:port");
+        }
+        if let Some(url) = &self.database_url
+            && !url.starts_with("postgres://")
+            && !url.starts_with("postgresql://")
+        {
+            anyhow::bail!("database_url must be a postgres:// or postgresql:// URL");
         }
         let mut seen = std::collections::HashSet::new();
         for s in &self.sources {

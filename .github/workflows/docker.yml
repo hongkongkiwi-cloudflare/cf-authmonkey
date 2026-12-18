@@ -1,0 +1,23 @@
+name: Container image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    uses: hongkongkiwi-selfhosted/ci-workflows/.github/workflows/docker-image.yml@main
+    with:
+      image: hongkongkiwi-selfhosted/opnsense-os-authmonkey
+      push: ${{ github.event_name != 'pull_request' }}

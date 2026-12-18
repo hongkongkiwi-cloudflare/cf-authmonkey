@@ -5,8 +5,8 @@
 **Self-hosted Rust identity provider with its own user database: forward-auth SSO, OAuth 2.1/OIDC server for MCP, self-service portal, and an OPNsense plugin.**
 
 <p>
-  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/actions/workflows/release.yml"><img src="https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/actions/workflows/release.yml/badge.svg" alt="CI Status" /></a>
-  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/releases/latest"><img src="https://img.shields.io/github/v/release/hongkongkiwi-opnsense/opnsense-os-authmonkey?label=release" alt="Latest Release" /></a>
+  <a href="https://github.com/hongkongkiwi-selfhosted/opnsense-os-authmonkey/actions/workflows/release.yml"><img src="https://github.com/hongkongkiwi-selfhosted/opnsense-os-authmonkey/actions/workflows/release.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/hongkongkiwi-selfhosted/opnsense-os-authmonkey/releases/latest"><img src="https://img.shields.io/github/v/release/hongkongkiwi-selfhosted/opnsense-os-authmonkey?label=release" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSD--2--Clause-blue.svg" alt="License: BSD-2-Clause" /></a>
   <img src="https://img.shields.io/badge/OPNsense-24%20%2F%2025%20%2F%2026-D94F00.svg" alt="OPNsense 24 / 25 / 26" />
   <img src="https://img.shields.io/badge/FreeBSD-14%20amd64-AB2B28.svg" alt="FreeBSD 14 amd64" />
@@ -28,7 +28,7 @@
 
 A small self-hosted identity provider in Rust, with its own user database,
 designed to sit in front of everything on an OPNsense box. Part of the
-[`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) OPNsense plugin
+[`hongkongkiwi-selfhosted`](https://github.com/hongkongkiwi-selfhosted) OPNsense plugin
 collection.
 
 This repository ships the standalone `authmonkey` service — a **forward-auth
@@ -398,7 +398,7 @@ verify → login → verify; recorded in the repo history message.
 ## OPNsense plugin
 
 [`plugin/`](plugin/) contains the `os-authmonkey` wrapper, modeled on the
-[`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) `opnsense-os-*`
+[`hongkongkiwi-selfhosted`](https://github.com/hongkongkiwi-selfhosted) `opnsense-os-*`
 house style: MVC pages for service control, base settings, and user
 management; a configd template that renders the base TOML plus the admin's
 extra config; an rc script running the service as an unprivileged `authmonkey`
@@ -407,9 +407,9 @@ producing a `pkg create` package.
 
 ### Distribution and current install status
 
-The tagged [`v0.4.2` release](https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey/releases/tag/v0.4.2)
+The tagged [`v0.4.2` release](https://github.com/hongkongkiwi-selfhosted/opnsense-os-authmonkey/releases/tag/v0.4.2)
 publishes `os-authmonkey-0.4.2.pkg`, and the plugin is listed in the unified
-[`hongkongkiwi-opnsense/opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages)
+[`hongkongkiwi-selfhosted/opnsense-packages`](https://github.com/hongkongkiwi-selfhosted/opnsense-packages)
 catalog manifest.
 
 Install the release package directly on OPNsense:
@@ -421,7 +421,7 @@ pkg add -f os-authmonkey-0.4.2.pkg
 Or bootstrap the catalog repository once the catalog has rebuilt with this release:
 
 ```sh
-fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-opnsense/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
+fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-selfhosted/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
 ```
 
 Then install `os-authmonkey` from **System → Firmware → Plugins** (or
@@ -437,13 +437,17 @@ To build from source on FreeBSD/OPNsense:
 - **Manual service deploy (without plugin)**: follow
   [`deploy/README.md`](deploy/README.md).
 
+## TrueNAS / Docker
+
+Also packaged as a TrueNAS SCALE app in [`truenas-packages`](https://github.com/hongkongkiwi-selfhosted/truenas-packages/tree/main/apps/authmonkey): container image `ghcr.io/hongkongkiwi-selfhosted/opnsense-os-authmonkey` built from this repository's `Dockerfile`.
+
 ## Related OPNsense Plugins
 
-Part of the [`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) OPNsense plugin collection:
+Part of the [`hongkongkiwi-selfhosted`](https://github.com/hongkongkiwi-selfhosted) OPNsense plugin collection:
 
-- **[`opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages)** — Unified signed FreeBSD/OPNsense `pkg` repository.
-- **[`os-anisette-v3-server`](https://github.com/hongkongkiwi-opnsense/opnsense-os-anisette-v3-server)** — Self-hosted Anisette v3 server for SideStore, LiveContainer and AltServer.
-- **[`os-turn`](https://github.com/hongkongkiwi-opnsense/opnsense-os-turn)** — Authenticated STUN/TURN server for WebRTC signalling.
+- **[`opnsense-packages`](https://github.com/hongkongkiwi-selfhosted/opnsense-packages)** — Unified signed FreeBSD/OPNsense `pkg` repository.
+- **[`os-anisette-v3-server`](https://github.com/hongkongkiwi-selfhosted/opnsense-os-anisette-v3-server)** — Self-hosted Anisette v3 server for SideStore, LiveContainer and AltServer.
+- **[`os-turn`](https://github.com/hongkongkiwi-selfhosted/opnsense-os-turn)** — Authenticated STUN/TURN server for WebRTC signalling.
 
 ## License
 

@@ -412,7 +412,8 @@ impl Store {
             return Ok(v);
         }
         conn.execute(
-            "INSERT OR IGNORE INTO config_kv (k, v) VALUES (?1, ?2)",
+            "INSERT INTO config_kv (k, v) VALUES (?1, ?2)
+             ON CONFLICT (k) DO NOTHING",
             params![key, candidate],
         )?;
         Ok(

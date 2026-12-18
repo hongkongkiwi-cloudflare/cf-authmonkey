@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+
+use crate::backend::Connection;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE users (
@@ -134,6 +135,207 @@ CREATE TABLE IF NOT EXISTS magic_links (
 CREATE INDEX idx_ml_expiry ON magic_links (expires_at);
 ";
 
+const SCHEMA_V6: &str = "
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    passkey_json TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user_id);
+CREATE TABLE IF NOT EXISTS email_otps (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    code_hash TEXT NOT NULL,
+    rd TEXT NOT NULL DEFAULT '/',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+";
+
+const SCHEMA_V7: &str = "
+ALTER TABLE authorization_codes ADD COLUMN nonce TEXT NOT NULL DEFAULT '';
+";
+
+const SCHEMA_V8: &str = "
+ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0;
+";
+
+const SCHEMA_V9: &str = "
+CREATE TABLE IF NOT EXISTS recovery_codes (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_user ON recovery_codes (user_id);
+CREATE TABLE IF NOT EXISTS password_resets (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pwreset_expiry ON password_resets (expires_at);
+";
+
+/// Full schema for a fresh PostgreSQL database (equivalent to SQLite schema v9).
+/// All integer/boolean-like columns are BIGINT so the portable store layer can
+/// bind i64 uniformly.
+const PG_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS users (
+    id BIGSERIAL PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    enabled BIGINT NOT NULL DEFAULT 1,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    totp_secret TEXT NOT NULL DEFAULT '',
+    totp_enabled BIGINT NOT NULL DEFAULT 0,
+    totp_last_step BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS groups (
+    id BIGSERIAL PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS user_groups (
+    user_id BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    group_id BIGINT NOT NULL REFERENCES groups (id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, group_id)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash BYTEA NOT NULL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    csrf_token TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    last_seen_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions (expires_at);
+CREATE TABLE IF NOT EXISTS throttles (
+    username TEXT PRIMARY KEY,
+    fail_count BIGINT NOT NULL,
+    locked_until BIGINT NOT NULL DEFAULT 0,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit (
+    id BIGSERIAL PRIMARY KEY,
+    ts BIGINT NOT NULL,
+    event TEXT NOT NULL,
+    username TEXT NOT NULL,
+    remote TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit (ts);
+CREATE TABLE IF NOT EXISTS linked_accounts (
+    id BIGSERIAL PRIMARY KEY,
+    source TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    email TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    UNIQUE (source, subject)
+);
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    secret_hash TEXT NOT NULL DEFAULT '',
+    redirect_uris TEXT NOT NULL DEFAULT '[]',
+    scopes TEXT NOT NULL DEFAULT '',
+    allow_client_credentials BIGINT NOT NULL DEFAULT 0,
+    allow_introspect BIGINT NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'config',
+    created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS consents (
+    user_id BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    scopes TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (user_id, client_id)
+);
+CREATE TABLE IF NOT EXISTS authorization_codes (
+    code_hash TEXT PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '',
+    nonce TEXT NOT NULL DEFAULT '',
+    expires_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS access_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id BIGINT REFERENCES users (id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_at_expiry ON access_tokens (expires_at);
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    used BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_rt_expiry ON refresh_tokens (expires_at);
+CREATE TABLE IF NOT EXISTS magic_links (
+    token_hash TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    rd TEXT NOT NULL DEFAULT '/',
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ml_expiry ON magic_links (expires_at);
+CREATE TABLE IF NOT EXISTS config_kv (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+    id TEXT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    passkey_json TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user_id);
+CREATE TABLE IF NOT EXISTS email_otps (
+    token_hash TEXT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    code_hash TEXT NOT NULL,
+    rd TEXT NOT NULL DEFAULT '/',
+    attempts BIGINT NOT NULL DEFAULT 0,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recovery_codes (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    used BIGINT NOT NULL DEFAULT 0,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_user ON recovery_codes (user_id);
+CREATE TABLE IF NOT EXISTS password_resets (
+    token_hash TEXT PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pwreset_expiry ON password_resets (expires_at);
+";
+
 /// Open (creating and migrating if needed) the SQLite store with the
 /// pragmas we rely on: WAL for concurrent readers, foreign keys on.
 pub fn open(path: &Path) -> Result<Connection> {
@@ -152,7 +354,7 @@ pub fn open(path: &Path) -> Result<Connection> {
             .with_context(|| format!("create database directory {}", parent.display()))?;
     }
     let conn =
-        Connection::open(path).with_context(|| format!("open database {}", path.display()))?;
+        rusqlite::Connection::open(path).with_context(|| format!("open database {}", path.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .context("set sqlite busy timeout")?;
     conn.pragma_update(None, "journal_mode", "WAL")
@@ -161,7 +363,8 @@ pub fn open(path: &Path) -> Result<Connection> {
         .context("set synchronous mode")?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .context("enable foreign keys")?;
-    migrate(&conn)?;
+    migrate_sqlite(&conn)?;
+    let wrapped = Connection::from_sqlite(conn);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -178,10 +381,19 @@ pub fn open(path: &Path) -> Result<Connection> {
             }
         }
     }
+    Ok(wrapped)
+}
+
+/// Open (creating schema if needed) a PostgreSQL-backed store.
+pub fn open_postgres(url: &str) -> Result<Connection> {
+    let conn = Connection::open_postgres(url).map_err(|e| anyhow::anyhow!(e))?;
+    conn.execute_batch(PG_SCHEMA)
+        .map_err(|e| anyhow::anyhow!(e))
+        .context("apply PostgreSQL schema")?;
     Ok(conn)
 }
 
-fn migrate(conn: &Connection) -> Result<()> {
+fn migrate_sqlite(conn: &rusqlite::Connection) -> Result<()> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .context("read user_version")?;
@@ -240,49 +452,3 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     Ok(())
 }
-
-const SCHEMA_V6: &str = "
-CREATE TABLE IF NOT EXISTS webauthn_credentials (
-    id TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL,
-    passkey_json TEXT NOT NULL,
-    label TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user_id);
-CREATE TABLE IF NOT EXISTS email_otps (
-    token_hash TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL,
-    code_hash TEXT NOT NULL,
-    rd TEXT NOT NULL DEFAULT '/',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
-);
-";
-
-const SCHEMA_V7: &str = "
-ALTER TABLE authorization_codes ADD COLUMN nonce TEXT NOT NULL DEFAULT '';
-";
-
-const SCHEMA_V8: &str = "
-ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0;
-";
-
-const SCHEMA_V9: &str = "
-CREATE TABLE IF NOT EXISTS recovery_codes (
-    id INTEGER PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    code_hash TEXT NOT NULL,
-    used INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_recovery_user ON recovery_codes (user_id);
-CREATE TABLE IF NOT EXISTS password_resets (
-    token_hash TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_pwreset_expiry ON password_resets (expires_at);
-";

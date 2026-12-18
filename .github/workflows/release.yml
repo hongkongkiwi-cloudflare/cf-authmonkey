@@ -161,16 +161,9 @@ jobs:
         with:
           files: |
             artifacts/os-authmonkey-freebsd-amd64/*
-      - name: Notify opnsense-packages catalog
-        env:
-          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
-        run: |
-          if [ -z "$PACKAGES_TOKEN" ]; then
-            echo "PACKAGES_TOKEN not set; catalog refreshes on the weekly schedule (see opnsense-packages README)."
-            exit 0
-          fi
-          curl -fsSL -X POST \
-            -H "Authorization: Bearer $PACKAGES_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/hongkongkiwi-opnsense/opnsense-packages/dispatches \
-            -d '{"event_type":"pkg-published"}'
+
+  notify:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release]
+    uses: hongkongkiwi-selfhosted/ci-workflows/.github/workflows/notify-catalog.yml@main
+    secrets: inherit

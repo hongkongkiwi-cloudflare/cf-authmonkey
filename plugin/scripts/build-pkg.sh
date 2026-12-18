@@ -41,7 +41,7 @@ origin: "www/os-authmonkey"
 categories: ["www"]
 licenses: ["BSD2CLAUSE"]
 comment: "AuthMonkey Identity Provider: forward-auth SSO with own user database"
-www: "https://github.com/hongkongkiwi-opnsense/opnsense-os-authmonkey"
+www: "https://github.com/hongkongkiwi-selfhosted/opnsense-os-authmonkey"
 maintainer: "andy@starship.nexus"
 prefix: "/"
 abi: "${ABI}"

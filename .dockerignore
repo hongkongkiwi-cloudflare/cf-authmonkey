@@ -1,0 +1,11 @@
+.git
+.github
+target
+dist
+plugin
+deploy
+tests
+ui
+node_modules
+.venv
+.freebsd-sysroot
