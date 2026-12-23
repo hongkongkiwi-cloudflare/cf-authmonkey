@@ -1,0 +1,39 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync fork with hongkongkiwi-selfhosted/authmonkey via GitHub API
+        id: api_sync
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api -X POST "/repos/${{ github.repository }}/merge-upstream" -f branch=main
+
+      - name: Fallback SHA-256 git merge from upstream
+        if: steps.api_sync.outcome != 'success'
+        run: |
+          git init --object-format=sha256 .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git remote add upstream "https://github.com/hongkongkiwi-selfhosted/authmonkey.git"
+          git fetch origin main
+          git fetch upstream main
+          git checkout -B main origin/main
+          git merge --no-edit upstream/main
+          git push origin main
