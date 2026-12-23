@@ -10,8 +10,16 @@ services:
       AUTHMONKEY_PUBLIC_URL: "${AUTHMONKEY_PUBLIC_URL:-http://localhost:7272}"
       AUTHMONKEY_DATABASE: "/var/lib/authmonkey/authmonkey.db"
       AUTHMONKEY_LOG_FORMAT: "${AUTHMONKEY_LOG_FORMAT:-json}"
-      # Use PostgreSQL instead of the embedded SQLite file:
+      # Use PostgreSQL, MySQL/MariaDB, or Cloudflare D1 instead of the embedded SQLite file:
       # AUTHMONKEY_DATABASE_URL: "postgres://authmonkey:change-me@postgres:5432/authmonkey"
+      # AUTHMONKEY_DATABASE_URL: "mysql://authmonkey:change-me@mysql:3306/authmonkey"
+      # AUTHMONKEY_DATABASE_URL: "d1://<cf_account_id>/<d1_database_id>"
+      # CLOUDFLARE_API_TOKEN: "${CLOUDFLARE_API_TOKEN:-}"
+      # Optional distributed cache (Redis or Cloudflare KV):
+      # AUTHMONKEY_CACHE__REDIS_URL: "redis://redis:6379/0"
+      # Optional Cloudflare Turnstile:
+      # AUTHMONKEY_SECURITY__TURNSTILE__SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
+      # AUTHMONKEY_TURNSTILE_SECRET: "${AUTHMONKEY_TURNSTILE_SECRET:-}"
     volumes:
       - authmonkey_data:/var/lib/authmonkey
 
@@ -32,6 +40,37 @@ services:
       timeout: 5s
       retries: 10
 
+  # Optional MySQL/MariaDB backend: `docker compose --profile mysql up -d`
+  mysql:
+    image: mariadb:11
+    profiles: ["mysql"]
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: authmonkey
+      MARIADB_USER: authmonkey
+      MARIADB_PASSWORD: "${MYSQL_PASSWORD:-change-me}"
+      MARIADB_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:-change-me-root}"
+    volumes:
+      - authmonkey_mysqldata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Optional Redis cache: `docker compose --profile redis up -d`
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   authmonkey_data:
   authmonkey_pgdata:
+  authmonkey_mysqldata:

@@ -17,9 +17,9 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 
 use crate::config::Config;
@@ -28,9 +28,17 @@ use crate::store::{Client, RefreshOutcome, Store};
 use crate::templates::{ConsentTpl, ScopeView};
 use crate::web::{App, AppError, current_session, message_page, page, percent_encode};
 
-pub const SUPPORTED_SCOPES: &[&str] = &["openid", "profile", "email", "mcp"];
+pub const SUPPORTED_SCOPES: &[&str] = &[
+    "openid",
+    "profile",
+    "email",
+    "groups",
+    "offline_access",
+    "mcp",
+];
 const ACCESS_TTL: i64 = 3600;
 const REFRESH_TTL: i64 = 30 * 86400;
+const PAR_TTL: i64 = 90;
 const CHALLENGE_LEN: usize = 43;
 
 // ---- startup: sync config-pinned clients into the database ----
@@ -63,16 +71,47 @@ pub fn sync_config_clients(cfg: &Config, store: &Store) {
     }
 }
 
+// ---- CORS for browser-based MCP & OAuth clients ----
+
+pub fn apply_cors(resp: &mut Response) {
+    let h = resp.headers_mut();
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        header::HeaderValue::from_static("*"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static(
+            "Authorization, Content-Type, Accept, MCP-Protocol-Version",
+        ),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        header::HeaderValue::from_static("86400"),
+    );
+}
+
+pub async fn cors_preflight() -> Response {
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    apply_cors(&mut resp);
+    resp
+}
+
 // ---- discovery ----
 
 pub async fn metadata(State(app): State<Arc<App>>) -> Response {
     let base = app.cfg.base_url();
-    let meta = json!({
+    let mut meta = json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
+        "pushed_authorization_request_endpoint": format!("{base}/par"),
+        "require_pushed_authorization_requests": false,
         "token_endpoint": format!("{base}/token"),
         "userinfo_endpoint": format!("{base}/userinfo"),
-        "registration_endpoint": app.cfg.dcr_enabled().then(|| format!("{base}/register")),
         "introspection_endpoint": format!("{base}/introspect"),
         "jwks_uri": format!("{base}/.well-known/jwks.json"),
         "revocation_endpoint": format!("{base}/revoke"),
@@ -80,17 +119,62 @@ pub async fn metadata(State(app): State<Arc<App>>) -> Response {
         "scopes_supported": SUPPORTED_SCOPES,
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
-        "subject_types_supported": ["public"],
+        "subject_types_supported": ["public", "pairwise"],
         "id_token_signing_alg_values_supported": ["EdDSA"],
-        "claims_supported": ["sub", "iss", "aud", "exp", "iat", "name", "email", "nonce"],
+        "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "at_hash", "name", "email", "groups", "nonce"],
         "code_challenge_methods_supported": ["S256"],
+        "prompt_values_supported": ["none", "login", "consent"],
+        "authorization_response_iss_parameter_supported": true,
+        "backchannel_logout_supported": true,
+        "backchannel_logout_session_supported": true,
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+    });
+    if app.cfg.dcr_enabled() {
+        meta["registration_endpoint"] = json!(format!("{base}/register"));
+    }
+    let mut resp = Json(meta).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    apply_cors(&mut resp);
+    resp
+}
+
+/// RFC 9728 OAuth 2.0 Protected Resource Metadata (root).
+pub async fn protected_resource_metadata(State(app): State<Arc<App>>) -> Response {
+    protected_resource_metadata_for(&app, None)
+}
+
+/// RFC 9728 OAuth 2.0 Protected Resource Metadata for a sub-path resource
+/// (`/.well-known/oauth-protected-resource/{*path}`).
+pub async fn protected_resource_metadata_subpath(
+    State(app): State<Arc<App>>,
+    Path(subpath): Path<String>,
+) -> Response {
+    let trimmed = subpath.trim_start_matches('/');
+    protected_resource_metadata_for(&app, (!trimmed.is_empty()).then_some(trimmed))
+}
+
+fn protected_resource_metadata_for(app: &App, subpath: Option<&str>) -> Response {
+    let base = app.cfg.base_url();
+    let resource = match subpath {
+        Some(p) => format!("{base}/{p}"),
+        None => base.to_string(),
+    };
+    let meta = json!({
+        "resource": resource,
+        "authorization_servers": [base],
+        "scopes_supported": SUPPORTED_SCOPES,
+        "bearer_methods_supported": ["header"],
+        "jwks_uri": format!("{base}/.well-known/jwks.json"),
     });
     let mut resp = Json(meta).into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    apply_cors(&mut resp);
     resp
 }
 
@@ -126,6 +210,7 @@ pub async fn jwks(State(app): State<Arc<App>>) -> Response {
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("public, max-age=300"),
     );
+    apply_cors(&mut resp);
     resp
 }
 
@@ -204,6 +289,122 @@ pub fn jwt_verify_any(store: &Store, token: &str) -> anyhow::Result<bool> {
     Ok(false)
 }
 
+/// Verify a JWT against any known signing key and return its claims if unexpired.
+pub fn jwt_verify_claims(store: &Store, token: &str) -> Option<serde_json::Value> {
+    let now = crate::now();
+    for key in store.list_jwt_keys().unwrap_or_default() {
+        if let Some(claims) = crypto::jwt_verify(&key.seed, token) {
+            if let Some(exp) = claims.get("exp").and_then(|v| v.as_i64())
+                && exp < now
+            {
+                return None;
+            }
+            return Some(claims);
+        }
+    }
+    None
+}
+
+/// OIDC Core §3.3.2.11 `at_hash` for EdDSA (Ed25519 uses SHA-512; take left-most 256 bits).
+fn compute_at_hash(access_token: &str) -> String {
+    let digest = Sha512::digest(access_token.as_bytes());
+    URL_SAFE_NO_PAD.encode(&digest[..32])
+}
+
+/// Compute `sub` for a client: public (username) or pairwise
+/// (`base64url(SHA-256(seed | sector_host | username))`).
+fn subject_for_client(app: &App, seed: &str, client_id: &str, username: &str) -> String {
+    let cfg_client = app.cfg.clients.iter().find(|c| c.id == client_id);
+    let is_pairwise = cfg_client
+        .and_then(|c| c.subject_type.as_deref())
+        .is_some_and(|t| t.eq_ignore_ascii_case("pairwise"));
+    if !is_pairwise {
+        return username.to_string();
+    }
+    let sector = cfg_client
+        .and_then(|c| c.redirect_uris.first())
+        .and_then(|u| {
+            let rest = u.split_once("://").map(|(_, r)| r).unwrap_or(u);
+            let authority = rest.split('/').next().unwrap_or(rest);
+            let host = authority.split(':').next().unwrap_or(authority);
+            (!host.is_empty()).then_some(host)
+        })
+        .unwrap_or(client_id);
+    let mut h = Sha256::new();
+    h.update(seed.as_bytes());
+    h.update(b"|");
+    h.update(sector.to_ascii_lowercase().as_bytes());
+    h.update(b"|");
+    h.update(username.as_bytes());
+    URL_SAFE_NO_PAD.encode(h.finalize())
+}
+
+/// OIDC Back-Channel Logout 1.0: asynchronously notify every configured client
+/// with a `backchannel_logout_uri` by POSTing a signed `logout_token` JWT.
+pub fn dispatch_backchannel_logout(app: &App, username: &str) {
+    let targets: Vec<(String, String, String)> = app
+        .cfg
+        .clients
+        .iter()
+        .filter_map(|c| {
+            let uri = c
+                .backchannel_logout_uri
+                .as_deref()
+                .filter(|u| u.starts_with("https://") || loopback(u))?;
+            Some((c.id.clone(), uri.to_string(), username.to_string()))
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let Ok(key) = ensure_jwt_key(&app.store) else {
+        return;
+    };
+    let iss = app.cfg.base_url();
+    let now = crate::now();
+    let payloads: Vec<(String, String, String)> = targets
+        .into_iter()
+        .filter_map(|(client_id, uri, uname)| {
+            let sub = subject_for_client(app, &key.seed, &client_id, &uname);
+            let jti = crypto::hex(&crypto::random_token().ok()?);
+            let claims = json!({
+                "iss": iss,
+                "sub": sub,
+                "aud": client_id,
+                "iat": now,
+                "exp": now + 120,
+                "jti": jti,
+                "events": {
+                    "http://schemas.openid.net/event/backchannel-logout": {}
+                }
+            });
+            let tok = crypto::jwt_sign_with_typ(&key.seed, "logout+jwt", &claims)?;
+            Some((client_id, uri, tok))
+        })
+        .collect();
+    if payloads.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(5))
+            .build();
+        for (client_id, uri, logout_token) in payloads {
+            if let Err(e) = agent
+                .post(&uri)
+                .send_form(&[("logout_token", logout_token.as_str())])
+            {
+                tracing::warn!(
+                    client = %client_id,
+                    uri = %uri,
+                    error = %e,
+                    "backchannel logout delivery failed"
+                );
+            }
+        }
+    });
+}
+
 fn hash_token(value: &str) -> String {
     crypto::hex(&crypto::token_hash(value.as_bytes()))
 }
@@ -236,8 +437,47 @@ fn valid_scope(scope: &str) -> Option<Vec<String>> {
     }
 }
 
+/// RFC 8252 §7.3: For loopback redirect URIs (`http://127.0.0.1`, `http://localhost`,
+/// `http://[::1]`), allow any port to match a registered loopback URI with the same
+/// scheme, host, path, and query.
+fn strip_loopback_port(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("http://")?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let h = &after_bracket[..end];
+        if h != "::1" {
+            return None;
+        }
+        "[::1]"
+    } else {
+        let h = authority.split(':').next().unwrap_or(authority);
+        if h != "127.0.0.1" && !h.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        h
+    };
+    Some((host.to_ascii_lowercase(), path_and_query.to_string()))
+}
+
 fn redirect_allowed(client: &Client, uri: &str) -> bool {
-    !uri.is_empty() && client.redirect_uris.iter().any(|u| u == uri)
+    if uri.is_empty() {
+        return false;
+    }
+    if client.redirect_uris.iter().any(|u| u == uri) {
+        return true;
+    }
+    if let Some(req_lp) = strip_loopback_port(uri) {
+        return client
+            .redirect_uris
+            .iter()
+            .filter_map(|u| strip_loopback_port(u))
+            .any(|reg_lp| reg_lp == req_lp);
+    }
+    false
 }
 
 fn loopback(uri: &str) -> bool {
@@ -350,6 +590,7 @@ fn unauthorized_client(msg: &str) -> Response {
         header::WWW_AUTHENTICATE,
         header::HeaderValue::from_static("Basic"),
     );
+    apply_cors(&mut resp);
     resp
 }
 
@@ -367,6 +608,7 @@ fn token_error(status: StatusCode, error: &str, description: &str) -> Response {
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    apply_cors(&mut resp);
     resp
 }
 
@@ -376,6 +618,7 @@ fn json_response(body: serde_json::Value, status: StatusCode) -> Response {
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    apply_cors(&mut resp);
     resp
 }
 
@@ -403,7 +646,7 @@ fn issue_tokens(
     };
     let sub = user
         .as_ref()
-        .map(|u| u.username.clone())
+        .map(|u| subject_for_client(app, &seed, client_id, &u.username))
         .unwrap_or_else(|| client_id.to_string());
     let aud = if resource.is_empty() {
         client_id.to_string()
@@ -423,8 +666,8 @@ fn issue_tokens(
     if !resource.is_empty() {
         claims["resource"] = json!(resource);
     }
-    let access =
-        crypto::jwt_sign(&seed, &claims).ok_or_else(|| anyhow::anyhow!("sign access token"))?;
+    let access = crypto::jwt_sign_with_typ(&seed, "at+jwt", &claims)
+        .ok_or_else(|| anyhow::anyhow!("sign access token"))?;
     app.store.put_access_token(
         &hash_token(&access),
         user_id,
@@ -446,10 +689,12 @@ fn issue_tokens(
     {
         let mut id_claims = json!({
             "iss": app.cfg.base_url(),
-            "sub": user.username,
+            "sub": sub,
             "aud": client_id,
             "iat": now,
+            "auth_time": now,
             "exp": now + ACCESS_TTL,
+            "at_hash": compute_at_hash(&access),
         });
         if let Some(nonce) = nonce.filter(|n| !n.is_empty()) {
             id_claims["nonce"] = json!(nonce);
@@ -459,6 +704,10 @@ fn issue_tokens(
         }
         if scopes.contains(&"profile") && !user.display_name.is_empty() {
             id_claims["name"] = json!(user.display_name);
+        }
+        if scopes.contains(&"groups") {
+            let groups = app.store.list_groups_for_username(&user.username)?;
+            id_claims["groups"] = json!(groups);
         }
         let id_token =
             crypto::jwt_sign(&seed, &id_claims).ok_or_else(|| anyhow::anyhow!("sign id token"))?;
@@ -482,7 +731,7 @@ fn issue_tokens(
 
 // ---- /authorize ----
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct AuthorizeQuery {
     pub client_id: Option<String>,
     pub redirect_uri: Option<String>,
@@ -493,6 +742,9 @@ pub struct AuthorizeQuery {
     pub code_challenge_method: Option<String>,
     pub resource: Option<String>,
     pub nonce: Option<String>,
+    pub request_uri: Option<String>,
+    pub prompt: Option<String>,
+    pub max_age: Option<i64>,
 }
 
 struct AuthorizeRequest {
@@ -503,14 +755,27 @@ struct AuthorizeRequest {
     challenge: String,
     resource: String,
     nonce: String,
+    prompt_none: bool,
+    prompt_login: bool,
+    prompt_consent: bool,
+    max_age: Option<i64>,
 }
 
 fn append_query(uri: &str, query: &str) -> String {
     format!("{uri}{}{query}", if uri.contains('?') { "&" } else { "?" })
 }
 
-fn authorize_error_redirect(redirect_uri: &str, state: Option<&str>, error: &str) -> Response {
-    let mut query = format!("error={}", percent_encode(error));
+fn authorize_error_redirect(
+    issuer: &str,
+    redirect_uri: &str,
+    state: Option<&str>,
+    error: &str,
+) -> Response {
+    let mut query = format!(
+        "error={}&iss={}",
+        percent_encode(error),
+        percent_encode(issuer)
+    );
     if let Some(state) = state
         .filter(|s| !s.is_empty() && s.len() <= 512 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
     {
@@ -520,7 +785,28 @@ fn authorize_error_redirect(redirect_uri: &str, state: Option<&str>, error: &str
     Redirect::to(append_query(redirect_uri, &query).as_str()).into_response()
 }
 
+fn parse_prompt(prompt: Option<&str>) -> Option<(bool, bool, bool)> {
+    let mut none = false;
+    let mut login = false;
+    let mut consent = false;
+    if let Some(p) = prompt {
+        for tok in p.split_whitespace() {
+            match tok {
+                "none" => none = true,
+                "login" => login = true,
+                "consent" => consent = true,
+                _ => return None,
+            }
+        }
+    }
+    if none && (login || consent) {
+        return None;
+    }
+    Some((none, login, consent))
+}
+
 fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Response> {
+    let issuer = app.cfg.base_url();
     let Some(client_id) = q.client_id.as_deref().filter(|s| !s.is_empty()) else {
         return Err(message_page(
             StatusCode::BAD_REQUEST,
@@ -555,6 +841,7 @@ fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Re
     }
     if q.response_type.as_deref() != Some("code") {
         return Err(authorize_error_redirect(
+            issuer,
             &redirect_uri,
             q.state.as_deref(),
             "unsupported_response_type",
@@ -562,6 +849,7 @@ fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Re
     }
     let Some(scope) = valid_scope(q.scope.as_deref().unwrap_or("")) else {
         return Err(authorize_error_redirect(
+            issuer,
             &redirect_uri,
             q.state.as_deref(),
             "invalid_scope",
@@ -570,6 +858,7 @@ fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Re
     let allowed = scope.iter().all(|s| client.scopes.contains(s));
     if !allowed {
         return Err(authorize_error_redirect(
+            issuer,
             &redirect_uri,
             q.state.as_deref(),
             "invalid_scope",
@@ -577,6 +866,7 @@ fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Re
     }
     let Some(challenge) = q.code_challenge.as_deref().map(str::to_owned) else {
         return Err(authorize_error_redirect(
+            issuer,
             &redirect_uri,
             q.state.as_deref(),
             "invalid_request",
@@ -589,6 +879,24 @@ fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Re
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(authorize_error_redirect(
+            issuer,
+            &redirect_uri,
+            q.state.as_deref(),
+            "invalid_request",
+        ));
+    }
+    let Some((prompt_none, prompt_login, prompt_consent)) = parse_prompt(q.prompt.as_deref())
+    else {
+        return Err(authorize_error_redirect(
+            issuer,
+            &redirect_uri,
+            q.state.as_deref(),
+            "invalid_request",
+        ));
+    };
+    if q.max_age.is_some_and(|m| m < 0) {
+        return Err(authorize_error_redirect(
+            issuer,
             &redirect_uri,
             q.state.as_deref(),
             "invalid_request",
@@ -602,6 +910,10 @@ fn parse_authorize(app: &App, q: &AuthorizeQuery) -> Result<AuthorizeRequest, Re
         challenge,
         resource: q.resource.clone().unwrap_or_default(),
         nonce: q.nonce.clone().unwrap_or_default(),
+        prompt_none,
+        prompt_login,
+        prompt_consent,
+        max_age: q.max_age,
     })
 }
 
@@ -635,7 +947,169 @@ fn redirect_with_code(
         url.push_str("&state=");
         url.push_str(&percent_encode(&req.state));
     }
+    // RFC 9207: Authorization Server Issuer Identification.
+    url.push_str("&iss=");
+    url.push_str(&percent_encode(app.cfg.base_url()));
     Ok(Redirect::to(url.as_str()).into_response())
+}
+
+/// Rebuild a `/authorize?...` return URL without `prompt=login` so re-auth
+/// doesn't loop after the user signs in again.
+fn authorize_return_url(req: &AuthorizeRequest) -> String {
+    let mut parts = vec![
+        format!("client_id={}", percent_encode(&req.client.id)),
+        format!("redirect_uri={}", percent_encode(&req.redirect_uri)),
+        "response_type=code".to_string(),
+        format!("scope={}", percent_encode(&req.scope.join(" "))),
+        format!("code_challenge={}", percent_encode(&req.challenge)),
+        "code_challenge_method=S256".to_string(),
+    ];
+    if !req.state.is_empty() {
+        parts.push(format!("state={}", percent_encode(&req.state)));
+    }
+    if !req.resource.is_empty() {
+        parts.push(format!("resource={}", percent_encode(&req.resource)));
+    }
+    if !req.nonce.is_empty() {
+        parts.push(format!("nonce={}", percent_encode(&req.nonce)));
+    }
+    if req.prompt_consent {
+        parts.push("prompt=consent".to_string());
+    }
+    if let Some(max_age) = req.max_age {
+        parts.push(format!("max_age={max_age}"));
+    }
+    format!("/authorize?{}", parts.join("&"))
+}
+
+// ---- /par (RFC 9126 Pushed Authorization Requests) ----
+
+#[derive(Deserialize)]
+pub struct ParForm {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub response_type: Option<String>,
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
+    pub resource: Option<String>,
+    pub nonce: Option<String>,
+    pub request_uri: Option<String>,
+    pub prompt: Option<String>,
+    pub max_age: Option<i64>,
+}
+
+pub async fn par(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(f): Form<ParForm>,
+) -> Result<Response, AppError> {
+    let client = match authenticate_client(
+        &app,
+        &headers,
+        f.client_id.as_deref(),
+        f.client_secret.as_deref(),
+        false,
+    ) {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    if f.request_uri.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "request_uri is not allowed in a pushed authorization request",
+        ));
+    }
+    let Some(redirect_uri) = f.redirect_uri.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "redirect_uri is required",
+        ));
+    };
+    if !redirect_allowed(&client, redirect_uri) {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "redirect_uri is not registered for this client",
+        ));
+    }
+    if f.response_type.as_deref() != Some("code") {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_response_type",
+            "response_type must be code",
+        ));
+    }
+    let Some(scope) = valid_scope(f.scope.as_deref().unwrap_or("")) else {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "unsupported scope",
+        ));
+    };
+    if !scope.iter().all(|s| client.scopes.contains(s)) {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "scope exceeds what this client may request",
+        ));
+    }
+    let Some(challenge) = f.code_challenge.as_deref() else {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "code_challenge is required",
+        ));
+    };
+    if f.code_challenge_method.as_deref() != Some("S256")
+        || challenge.len() != CHALLENGE_LEN
+        || !challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid PKCE code_challenge or code_challenge_method",
+        ));
+    }
+    if parse_prompt(f.prompt.as_deref()).is_none() || f.max_age.is_some_and(|m| m < 0) {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid prompt or max_age",
+        ));
+    }
+    let payload = AuthorizeQuery {
+        client_id: Some(client.id.clone()),
+        redirect_uri: Some(redirect_uri.to_string()),
+        response_type: Some("code".into()),
+        scope: Some(scope.join(" ")),
+        state: f.state,
+        code_challenge: Some(challenge.to_string()),
+        code_challenge_method: Some("S256".into()),
+        resource: f.resource,
+        nonce: f.nonce,
+        request_uri: None,
+        prompt: f.prompt,
+        max_age: f.max_age,
+    };
+    let serialized =
+        serde_json::to_string(&payload).map_err(|e| AppError::from(anyhow::Error::from(e)))?;
+    let request_uri = format!(
+        "urn:ietf:params:oauth:request_uri:{}",
+        crypto::hex(&crypto::random_token()?)
+    );
+    app.store
+        .put_pushed_request(&request_uri, &client.id, &serialized, crate::now(), PAR_TTL)?;
+    Ok(json_response(
+        json!({ "request_uri": request_uri, "expires_in": PAR_TTL }),
+        StatusCode::CREATED,
+    ))
 }
 
 pub async fn authorize_get(
@@ -644,24 +1118,99 @@ pub async fn authorize_get(
     OriginalUri(uri): OriginalUri,
     Query(q): Query<AuthorizeQuery>,
 ) -> Result<Response, AppError> {
-    let req = match parse_authorize(&app, &q) {
+    let resolved = if let Some(request_uri) = q.request_uri.as_deref().filter(|s| !s.is_empty()) {
+        let Some(client_id) = q.client_id.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok(message_page(
+                StatusCode::BAD_REQUEST,
+                "Authorize",
+                "Missing client_id for request_uri.".into(),
+            ));
+        };
+        let Some(payload) =
+            app.store
+                .consume_pushed_request(request_uri, client_id, crate::now())?
+        else {
+            return Ok(message_page(
+                StatusCode::BAD_REQUEST,
+                "Authorize",
+                "Invalid or expired request_uri.".into(),
+            ));
+        };
+        serde_json::from_str::<AuthorizeQuery>(&payload)
+            .map_err(|e| AppError::from(anyhow::Error::from(e)))?
+    } else {
+        q
+    };
+    let req = match parse_authorize(&app, &resolved) {
         Ok(r) => r,
         Err(resp) => return Ok(resp),
     };
-    let Some((user, token_hash)) = current_session(&app, &jar).await? else {
-        // Keep the return target relative to the portal so it survives strict
-        // cookie_domain / single-host rules.
-        let here = uri
-            .path_and_query()
-            .map(|p| p.as_str())
-            .unwrap_or("/authorize");
+    let session = current_session(&app, &jar).await?;
+    let now = crate::now();
+    let max_age_exceeded = session
+        .as_ref()
+        .zip(req.max_age)
+        .is_some_and(|((u, _), max_age)| now.saturating_sub(u.created_at) > max_age);
+
+    if req.prompt_none {
+        let Some((user, _)) = session else {
+            return Ok(authorize_error_redirect(
+                app.cfg.base_url(),
+                &req.redirect_uri,
+                (!req.state.is_empty()).then_some(req.state.as_str()),
+                "login_required",
+            ));
+        };
+        if max_age_exceeded {
+            return Ok(authorize_error_redirect(
+                app.cfg.base_url(),
+                &req.redirect_uri,
+                (!req.state.is_empty()).then_some(req.state.as_str()),
+                "login_required",
+            ));
+        }
+        if !app
+            .store
+            .consent_granted(user.id, &req.client.id, &req.scope)?
+        {
+            return Ok(authorize_error_redirect(
+                app.cfg.base_url(),
+                &req.redirect_uri,
+                (!req.state.is_empty()).then_some(req.state.as_str()),
+                "consent_required",
+            ));
+        }
+        return redirect_with_code(&app, &req, user.id, None);
+    }
+
+    if req.prompt_login || max_age_exceeded {
+        let rd = authorize_return_url(&req);
         return Ok(
-            Redirect::to(format!("/login?rd={}", percent_encode(here)).as_str()).into_response(),
+            Redirect::to(format!("/login?reauth=1&rd={}", percent_encode(&rd)).as_str())
+                .into_response(),
+        );
+    }
+
+    let Some((user, token_hash)) = session else {
+        // Keep the return target relative to the portal so it survives strict
+        // cookie_domain / single-host rules. If this came from a single-use
+        // PAR request_uri, reconstruct the expanded /authorize query so it
+        // works after login.
+        let here = if uri.query().is_some_and(|qs| qs.contains("request_uri=")) {
+            authorize_return_url(&req)
+        } else {
+            uri.path_and_query()
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_else(|| "/authorize".to_string())
+        };
+        return Ok(
+            Redirect::to(format!("/login?rd={}", percent_encode(&here)).as_str()).into_response(),
         );
     };
-    if app
-        .store
-        .consent_granted(user.id, &req.client.id, &req.scope)?
+    if !req.prompt_consent
+        && app
+            .store
+            .consent_granted(user.id, &req.client.id, &req.scope)?
     {
         return redirect_with_code(&app, &req, user.id, None);
     }
@@ -697,6 +1246,8 @@ fn scope_description(scope: &str) -> &'static str {
         "openid" => "Confirm who you are",
         "profile" => "See your name",
         "email" => "See your email address",
+        "groups" => "See your group memberships",
+        "offline_access" => "Stay signed in (refresh tokens)",
         "mcp" => "Access MCP servers on your behalf",
         _ => "Access",
     }
@@ -746,6 +1297,9 @@ pub async fn authorize_post(
         ),
         resource: f.resource.clone(),
         nonce: f.nonce.clone(),
+        request_uri: None,
+        prompt: None,
+        max_age: None,
     };
     let req = match parse_authorize(&app, &q) {
         Ok(r) => r,
@@ -1191,6 +1745,10 @@ pub async fn userinfo(
     }
     if scopes.contains(&"email") && !user.email.is_empty() {
         body["email"] = json!(user.email);
+    }
+    if scopes.contains(&"groups") {
+        let groups = app.store.list_groups_for_username(&user.username)?;
+        body["groups"] = json!(groups);
     }
     Ok(json_response(body, StatusCode::OK))
 }

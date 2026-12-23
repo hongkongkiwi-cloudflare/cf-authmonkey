@@ -56,6 +56,7 @@ pub struct SessionUser {
     pub impersonator: String,
     pub ip: String,
     pub user_agent: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,12 +105,71 @@ impl Store {
         })
     }
 
+    pub fn open_mysql(url: &str) -> Result<Self, StoreError> {
+        Ok(Self {
+            conn: Mutex::new(db::open_mysql(url)?),
+        })
+    }
+
+    pub fn open_d1(
+        account_id: &str,
+        database_id: &str,
+        api_token: &str,
+        api_base: &str,
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
+            conn: Mutex::new(db::open_d1(account_id, database_id, api_token, api_base)?),
+        })
+    }
+
     pub fn from_config(cfg: &Config) -> Result<Self, StoreError> {
-        if let Some(url) = cfg.database_url.as_deref().filter(|u| !u.is_empty()) {
-            Self::open_postgres(url)
-        } else {
-            Self::open(&cfg.database)
+        if let Some(d1) = &cfg.d1 {
+            let token_env = d1
+                .api_token_env
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("CLOUDFLARE_API_TOKEN");
+            let token = std::env::var(token_env).map_err(|_| {
+                StoreError::Other(anyhow::anyhow!(
+                    "Cloudflare D1 configured but env var {token_env} is not set"
+                ))
+            })?;
+            let api_base = d1
+                .api_base
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("https://api.cloudflare.com/client/v4");
+            return Self::open_d1(&d1.account_id, &d1.database_id, &token, api_base);
         }
+        if let Some(url) = cfg.database_url.as_deref().filter(|u| !u.is_empty()) {
+            if url.starts_with("mysql://") {
+                return Self::open_mysql(url);
+            }
+            if let Some(rest) = url.strip_prefix("d1://") {
+                let Some((account_id, database_id)) = rest.split_once('/') else {
+                    return Err(StoreError::Other(anyhow::anyhow!(
+                        "d1:// URL must be formatted as d1://<account_id>/<database_id>"
+                    )));
+                };
+                let token = std::env::var("CLOUDFLARE_API_TOKEN").map_err(|_| {
+                    StoreError::Other(anyhow::anyhow!(
+                        "d1:// database_url requires CLOUDFLARE_API_TOKEN env var"
+                    ))
+                })?;
+                return Self::open_d1(
+                    account_id,
+                    database_id,
+                    &token,
+                    "https://api.cloudflare.com/client/v4",
+                );
+            }
+            return Self::open_postgres(url);
+        }
+        Self::open(&cfg.database)
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.conn().backend_name()
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -916,7 +976,7 @@ impl Store {
             .query_row(
                 "SELECT u.id, u.username, u.display_name, u.email, u.totp_enabled,
                         EXISTS(SELECT 1 FROM webauthn_credentials w WHERE w.user_id = u.id),
-                        s.impersonator, s.ip, s.user_agent
+                        s.impersonator, s.ip, s.user_agent, s.created_at
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.enabled = 1
                    AND (?3 = 0 OR s.last_seen_at > ?2 - ?3)",
@@ -934,6 +994,7 @@ impl Store {
                         impersonator: r.get(6)?,
                         ip: r.get(7)?,
                         user_agent: r.get(8)?,
+                        created_at: r.get(9)?,
                     })
                 },
             )
@@ -1606,6 +1667,143 @@ impl Store {
             params![client_id],
         )?;
         Ok(())
+    }
+
+    /// Store a Pushed Authorization Request (RFC 9126).
+    pub fn put_pushed_request(
+        &self,
+        request_uri: &str,
+        client_id: &str,
+        payload: &str,
+        now: i64,
+        ttl_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.conn().execute(
+            "INSERT INTO pushed_auth_requests (request_uri, client_id, payload, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![request_uri, client_id, payload, now, now + ttl_secs],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically consume a Pushed Authorization Request if unexpired and matching `client_id`.
+    pub fn consume_pushed_request(
+        &self,
+        request_uri: &str,
+        client_id: &str,
+        now: i64,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM pushed_auth_requests WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        let payload: Option<String> = conn
+            .query_row(
+                "DELETE FROM pushed_auth_requests
+                 WHERE request_uri = ?1 AND client_id = ?2 AND expires_at > ?3
+                 RETURNING payload",
+                params![request_uri, client_id, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(payload)
+    }
+
+    // ---- Cloudflare Access-style service tokens ----
+
+    pub fn create_service_token(
+        &self,
+        name: &str,
+        client_id: &str,
+        secret_hash: &str,
+        created_by: &str,
+        expires_at: i64,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let conn = self.conn();
+        let id: i64 = conn.query_row(
+            "INSERT INTO service_tokens (name, client_id, secret_hash, created_by, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+            params![name, client_id, secret_hash, created_by, now, expires_at],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_service_tokens(&self) -> Result<Vec<ServiceTokenRow>, StoreError> {
+        let conn = self.conn();
+        let stmt = conn.prepare(
+            "SELECT id, name, client_id, created_by, created_at, expires_at, last_seen_at
+             FROM service_tokens ORDER BY id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ServiceTokenRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    client_id: r.get(2)?,
+                    created_by: r.get(3)?,
+                    created_at: r.get(4)?,
+                    expires_at: r.get(5)?,
+                    last_seen_at: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_service_token(&self, id: i64) -> Result<bool, StoreError> {
+        let n = self
+            .conn()
+            .execute("DELETE FROM service_tokens WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// Verify a `CF-Access-Client-Id` / `CF-Access-Client-Secret` pair.
+    /// Returns `Some(ServiceTokenRow)` if valid and unexpired, updating `last_seen_at`.
+    pub fn verify_service_token(
+        &self,
+        client_id: &str,
+        secret_hash: &str,
+        now: i64,
+    ) -> Result<Option<ServiceTokenRow>, StoreError> {
+        let conn = self.conn();
+        let row: Option<(ServiceTokenRow, String)> = conn
+            .query_row(
+                "SELECT id, name, client_id, created_by, created_at, expires_at, last_seen_at, secret_hash
+                 FROM service_tokens WHERE client_id = ?1",
+                params![client_id],
+                |r| {
+                    Ok((
+                        ServiceTokenRow {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            client_id: r.get(2)?,
+                            created_by: r.get(3)?,
+                            created_at: r.get(4)?,
+                            expires_at: r.get(5)?,
+                            last_seen_at: r.get(6)?,
+                        },
+                        r.get::<String>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((st, stored_hash)) = row else {
+            return Ok(None);
+        };
+        if st.expires_at != 0 && st.expires_at <= now {
+            return Ok(None);
+        }
+        if !crate::crypto::ct_eq_str(&stored_hash, secret_hash) {
+            return Ok(None);
+        }
+        let _ = conn.execute(
+            "UPDATE service_tokens SET last_seen_at = ?1 WHERE id = ?2",
+            params![now, st.id],
+        );
+        Ok(Some(st))
     }
 
     fn revoke_client_tokens_conn(
@@ -2446,4 +2644,15 @@ pub struct RefreshData {
     pub client_id: String,
     pub scope: String,
     pub resource: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceTokenRow {
+    pub id: i64,
+    pub name: String,
+    pub client_id: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_seen_at: i64,
 }

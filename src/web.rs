@@ -36,10 +36,13 @@ const MAX_PASSWORD_LEN: usize = 1024;
 /// may have very little memory to spare.
 const MAX_HASH_CONCURRENCY: usize = 4;
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const CSP_TURNSTILE: &str = "default-src 'none'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'self'; connect-src 'self' https://challenges.cloudflare.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+pub const CF_AUTH_COOKIE: &str = "CF_Authorization";
 
 pub struct App {
     pub cfg: Config,
     pub store: Arc<Store>,
+    pub cache: crate::cache::Cache,
     /// PHC hash of a random throwaway password. It is verified against when
     /// the submitted username does not exist, so response timing does not
     /// reveal whether an account exists.
@@ -69,10 +72,12 @@ pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
                 .map(|b| b.to_vec())
                 .unwrap_or_default()
         });
+    let cache = crate::cache::Cache::from_config(cfg.cache.as_ref())?;
     let app = App {
         dummy_hash: crypto::hash_password(&dummy)?,
         cfg,
         store,
+        cache,
         hash_permits: Arc::new(Semaphore::new(MAX_HASH_CONCURRENCY)),
         http: ureq::AgentBuilder::new()
             .timeout_read(Duration::from_secs(10))
@@ -90,10 +95,16 @@ pub fn build_app(cfg: Config, store: Arc<Store>) -> anyhow::Result<App> {
 }
 
 pub fn router(app: App) -> Router {
+    let csp = if app.cfg.security.turnstile_enabled() {
+        CSP_TURNSTILE
+    } else {
+        CSP
+    };
     let state = Arc::new(app);
     let track = Arc::clone(&state);
     Router::new()
         .route("/", get(root))
+        .route("/apps", get(apps_launcher))
         .route("/login", get(login_get).post(login_post))
         .route("/login/oauth/{id}", get(oauth_begin))
         .route("/login/oauth/{id}/callback", get(oauth_callback))
@@ -114,8 +125,14 @@ pub fn router(app: App) -> Router {
             "/authorize",
             get(crate::issuer::authorize_get).post(crate::issuer::authorize_post),
         )
-        .route("/token", post(crate::issuer::token))
-        .route("/.well-known/jwks.json", get(crate::issuer::jwks))
+        .route(
+            "/token",
+            post(crate::issuer::token).options(crate::issuer::cors_preflight),
+        )
+        .route(
+            "/.well-known/jwks.json",
+            get(crate::issuer::jwks).options(crate::issuer::cors_preflight),
+        )
         .route("/account/passkeys", get(crate::passkey::passkeys_page))
         .route(
             "/account/passkeys/start",
@@ -140,6 +157,14 @@ pub fn router(app: App) -> Router {
         .route("/admin", get(crate::admin::admin_page))
         .route("/admin/groups", post(crate::admin::groups_post))
         .route("/admin/clients", post(crate::admin::clients_post))
+        .route(
+            "/admin/service-tokens/create",
+            post(crate::admin::admin_service_token_create),
+        )
+        .route(
+            "/admin/service-tokens/delete",
+            post(crate::admin::admin_service_token_delete),
+        )
         .route("/admin/users/create", post(crate::admin::users_create))
         .route("/admin/users/delete", post(crate::admin::users_delete))
         .route("/admin/users/password", post(crate::admin::users_password))
@@ -242,27 +267,66 @@ pub fn router(app: App) -> Router {
             "/api/admin/v1/api-tokens/{id}",
             axum::routing::delete(crate::api::delete_api_token),
         )
-        .route("/introspect", post(crate::issuer::introspect))
-        .route("/revoke", post(crate::issuer::revoke))
+        .route(
+            "/api/admin/v1/service-tokens",
+            get(crate::api::list_service_tokens).post(crate::api::create_service_token),
+        )
+        .route(
+            "/api/admin/v1/service-tokens/{id}",
+            axum::routing::delete(crate::api::delete_service_token),
+        )
+        .route(
+            "/par",
+            post(crate::issuer::par).options(crate::issuer::cors_preflight),
+        )
+        .route(
+            "/introspect",
+            post(crate::issuer::introspect).options(crate::issuer::cors_preflight),
+        )
+        .route(
+            "/revoke",
+            post(crate::issuer::revoke).options(crate::issuer::cors_preflight),
+        )
         .route(
             "/userinfo",
-            get(crate::issuer::userinfo).post(crate::issuer::userinfo),
+            get(crate::issuer::userinfo)
+                .post(crate::issuer::userinfo)
+                .options(crate::issuer::cors_preflight),
         )
-        .route("/register", post(crate::issuer::register))
+        .route(
+            "/register",
+            post(crate::issuer::register).options(crate::issuer::cors_preflight),
+        )
         .route(
             "/register/{client_id}",
             get(crate::issuer::dcr_get)
                 .put(crate::issuer::dcr_put)
-                .delete(crate::issuer::dcr_delete),
+                .delete(crate::issuer::dcr_delete)
+                .options(crate::issuer::cors_preflight),
         )
         .route(
             "/.well-known/oauth-authorization-server",
-            get(crate::issuer::metadata),
+            get(crate::issuer::metadata).options(crate::issuer::cors_preflight),
         )
         .route(
             "/.well-known/openid-configuration",
-            get(crate::issuer::metadata),
+            get(crate::issuer::metadata).options(crate::issuer::cors_preflight),
         )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::issuer::protected_resource_metadata).options(crate::issuer::cors_preflight),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/{*path}",
+            get(crate::issuer::protected_resource_metadata_subpath)
+                .options(crate::issuer::cors_preflight),
+        )
+        .route(
+            "/cdn-cgi/access/certs",
+            get(crate::issuer::jwks).options(crate::issuer::cors_preflight),
+        )
+        .route("/cdn-cgi/access/logout", get(access_logout_get))
+        .route("/cdn-cgi/access/get-identity", get(access_get_identity))
         .route("/account", get(crate::selfservice::account))
         .route("/account/password", post(crate::selfservice::password_post))
         .route(
@@ -335,10 +399,14 @@ pub fn router(app: App) -> Router {
         .route("/passkey-login.js", get(passkey_login_js))
         .route("/passkeys.js", get(passkeys_js))
         .route("/admin.js", get(admin_js))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            crate::security::geo_ip_gate,
+        ))
         .layer(DefaultBodyLimit::max(MAX_LOGIN_BODY))
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(CSP),
+            HeaderValue::from_static(csp),
         ))
         .layer(SetResponseHeaderLayer::overriding(
             HeaderName::from_static("x-content-type-options"),
@@ -714,9 +782,63 @@ async fn root(State(app): State<Arc<App>>, jar: CookieJar) -> Result<Response, A
     }
 }
 
+async fn apps_launcher(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let Some((user, _)) = current_session(&app, &jar).await? else {
+        return Ok(Redirect::to("/login?rd=/apps").into_response());
+    };
+    let ip = crate::security::client_ip(&headers, &app.cfg.security);
+    let country = crate::security::client_country(&headers, &app.cfg.security);
+    let mtls_cn = crate::security::client_mtls_cn(&headers, &app.cfg.security);
+    let ctx = crate::config::AccessContext {
+        groups: &user.groups,
+        email: &user.email,
+        client_ip: &ip,
+        country: &country,
+        mtls_cn: mtls_cn.as_deref(),
+        service_token_id: None,
+    };
+    let scheme = if app.cfg.public_url.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    let mut apps = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for p in &app.cfg.policies {
+        if p.host.starts_with("*.") || p.action.eq_ignore_ascii_case("block") {
+            continue;
+        }
+        if !p.action.eq_ignore_ascii_case("bypass") && !p.evaluate(&ctx) {
+            continue;
+        }
+        let host_lower = p.host.to_ascii_lowercase();
+        if !seen.insert(host_lower) {
+            continue;
+        }
+        let path_prefix = p.paths.first().map(String::as_str).unwrap_or("");
+        apps.push(crate::templates::LauncherApp {
+            host: p.host.clone(),
+            url: format!("{scheme}://{}{path_prefix}", p.host),
+            require_mfa: p.require_mfa.unwrap_or_else(|| app.cfg.mfa_required()),
+        });
+    }
+    page(
+        crate::templates::AppsTpl {
+            username: &user.username,
+            apps: &apps,
+        },
+        StatusCode::OK,
+    )
+}
+
 #[derive(Deserialize)]
 pub struct RdQuery {
     pub rd: Option<String>,
+    pub reauth: Option<String>,
 }
 
 async fn login_get(
@@ -725,7 +847,7 @@ async fn login_get(
     Query(q): Query<RdQuery>,
 ) -> Result<Response, AppError> {
     let rd = safe_rd(q.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
-    if current_session(&app, &jar).await?.is_some() {
+    if q.reauth.as_deref() != Some("1") && current_session(&app, &jar).await?.is_some() {
         return Ok(Redirect::to(&rd).into_response());
     }
     let csrf = crypto::hex(&crypto::random_token()?);
@@ -751,6 +873,7 @@ async fn login_get(
             passkey_enabled: app.cfg.passkeys_enabled(),
             otp_enabled: app.cfg.email_otp_enabled(),
             reset_enabled: app.cfg.password_reset_enabled(),
+            turnstile_site_key: app.cfg.security.turnstile_site_key(),
         },
         StatusCode::OK,
     )?;
@@ -763,6 +886,8 @@ pub struct LoginForm {
     pub password: String,
     pub rd: Option<String>,
     pub csrf: Option<String>,
+    #[serde(rename = "cf-turnstile-response")]
+    pub turnstile_response: Option<String>,
 }
 
 async fn login_post(
@@ -790,6 +915,41 @@ async fn login_post(
     }
 
     let rd = safe_rd(form.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
+
+    // Optional Cloudflare Turnstile verification before credential check.
+    let turnstile_ip = crate::security::client_ip(&headers, &app.cfg.security);
+    if let Err(msg) = crate::security::verify_turnstile(
+        app.cfg.security.turnstile.as_ref(),
+        form.turnstile_response.as_deref(),
+        &turnstile_ip,
+    ) {
+        let sources: Vec<crate::templates::SourceLink> = app
+            .cfg
+            .sources
+            .iter()
+            .map(|s| crate::templates::SourceLink {
+                id: &s.id,
+                label: &s.label,
+            })
+            .collect();
+        return page(
+            LoginTpl {
+                rd: &rd,
+                rd_enc: &percent_encode(&rd),
+                csrf: form.csrf.as_deref().unwrap_or(""),
+                error: msg,
+                retry_secs: 0,
+                sources: &sources,
+                magic_enabled: app.cfg.magic_enabled(),
+                passkey_enabled: app.cfg.passkeys_enabled(),
+                otp_enabled: app.cfg.email_otp_enabled(),
+                reset_enabled: app.cfg.password_reset_enabled(),
+                turnstile_site_key: app.cfg.security.turnstile_site_key(),
+            },
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
     let identifier = form.username.trim().to_lowercase();
     let now = crate::now();
 
@@ -896,6 +1056,28 @@ async fn login_post(
                 &crypto::hex(&token),
                 app.cfg.session_ttl(),
             ));
+            let jar = if let Ok(cf_jwt) = sign_access_assertion(
+                &app,
+                &app.cfg.public_url,
+                &user_auth.username,
+                &user_auth.display_name,
+                &user_auth.email,
+                &app.store
+                    .list_groups_for_username(&user_auth.username)
+                    .unwrap_or_default(),
+                None,
+                None,
+                now,
+            ) {
+                jar.add(auth_cookie(
+                    &app.cfg,
+                    CF_AUTH_COOKIE,
+                    &cf_jwt,
+                    app.cfg.session_ttl(),
+                ))
+            } else {
+                jar
+            };
             let target = post_login_target(&app, id, &rd)?;
             Ok((jar, Redirect::to(&target)).into_response())
         }
@@ -942,6 +1124,7 @@ fn locked_login_page(app: &App, rd: &str, csrf: Option<&str>, wait: i64) -> Resp
             passkey_enabled: app.cfg.passkeys_enabled(),
             otp_enabled: app.cfg.email_otp_enabled(),
             reset_enabled: app.cfg.password_reset_enabled(),
+            turnstile_site_key: app.cfg.security.turnstile_site_key(),
         },
         StatusCode::TOO_MANY_REQUESTS,
     ) {
@@ -995,6 +1178,7 @@ fn deny_login(
             passkey_enabled: app.cfg.passkeys_enabled(),
             otp_enabled: app.cfg.email_otp_enabled(),
             reset_enabled: app.cfg.password_reset_enabled(),
+            turnstile_site_key: app.cfg.security.turnstile_site_key(),
         },
         StatusCode::UNAUTHORIZED,
     ) {
@@ -1531,6 +1715,8 @@ async fn finish_session(
 pub struct LogoutQuery {
     pub rd: Option<String>,
     pub post_logout_redirect_uri: Option<String>,
+    pub id_token_hint: Option<String>,
+    pub state: Option<String>,
 }
 
 async fn logout_get(
@@ -1541,11 +1727,38 @@ async fn logout_get(
     let Some((user, token_hash)) = current_session(&app, &jar).await? else {
         return Ok(Redirect::to("/login").into_response());
     };
-    let csrf = app.store.session_csrf(&token_hash)?;
-    let rd = safe_rd(
+    let mut rd = safe_rd(
         q.rd.or(q.post_logout_redirect_uri).as_deref().unwrap_or(""),
         app.cfg.cookie_domain(),
     );
+    if let Some(st) = q
+        .state
+        .as_deref()
+        .filter(|s| !s.is_empty() && s.len() <= 512)
+        && rd != "/"
+    {
+        let sep = if rd.contains('?') { '&' } else { '?' };
+        rd.push_str(&format!("{sep}state={}", percent_encode(st)));
+    }
+    // OIDC RP-Initiated Logout 1.0: when a valid `id_token_hint` signed by us matches
+    // the current user, perform logout directly without an extra confirmation click.
+    if let Some(hint) = q.id_token_hint.as_deref().filter(|s| !s.is_empty())
+        && let Some(claims) = crate::issuer::jwt_verify_claims(&app.store, hint)
+        && claims.get("sub").and_then(|v| v.as_str()) == Some(user.username.as_str())
+    {
+        app.store.delete_session(&token_hash)?;
+        app.store.audit("logout", &user.username, "", "oidc_rp")?;
+        crate::issuer::dispatch_backchannel_logout(&app, &user.username);
+        let jar = jar
+            .remove(unset_cookie(&app.cfg, app.cfg.cookie_name()))
+            .remove(unset_cookie(&app.cfg, CF_AUTH_COOKIE));
+        if rd != "/" {
+            return Ok((jar, Redirect::to(rd.as_str())).into_response());
+        }
+        let body = page(SignedOutTpl, StatusCode::OK)?;
+        return Ok((jar, body).into_response());
+    }
+    let csrf = app.store.session_csrf(&token_hash)?;
     page(
         LogoutTpl {
             username: &user.username,
@@ -1581,7 +1794,10 @@ async fn logout_post(
     }
     app.store.delete_session(&token_hash)?;
     app.store.audit("logout", &user.username, "", "")?;
-    let jar = jar.remove(unset_cookie(&app.cfg, app.cfg.cookie_name()));
+    crate::issuer::dispatch_backchannel_logout(&app, &user.username);
+    let jar = jar
+        .remove(unset_cookie(&app.cfg, app.cfg.cookie_name()))
+        .remove(unset_cookie(&app.cfg, CF_AUTH_COOKIE));
     let rd = safe_rd(form.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
     if rd != "/" {
         return Ok((jar, Redirect::to(rd.as_str())).into_response());
@@ -1610,18 +1826,161 @@ async fn verify(
         // Only the trusted proxy should ever call this endpoint.
         return Ok((StatusCode::BAD_REQUEST, "missing X-Forwarded-Host").into_response());
     };
-    let Some((user, _token_hash)) = current_session(&app, &jar).await? else {
+    let fwd_uri = header_str(&headers, &HeaderName::from_static("x-forwarded-uri"))
+        .or_else(|| header_str(&headers, &HeaderName::from_static("x-original-uri")))
+        .unwrap_or("/");
+    let fwd_method = header_str(&headers, &HeaderName::from_static("x-forwarded-method"))
+        .or_else(|| header_str(&headers, &HeaderName::from_static("x-original-method")))
+        .unwrap_or("GET");
+    let client_ip = crate::security::client_ip(&headers, &app.cfg.security);
+    let client_country = crate::security::client_country(&headers, &app.cfg.security);
+    let client_mtls_cn = crate::security::client_mtls_cn(&headers, &app.cfg.security);
+
+    // Per-app policy (supports exact & wildcard host + optional path prefixes).
+    let policy = app.cfg.policy_for_request(fwd_host, fwd_uri);
+    if let Some(policy) = policy {
+        if policy.action.eq_ignore_ascii_case("bypass") {
+            let mut resp = StatusCode::OK.into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(resp);
+        }
+        if policy.cors_preflight_bypass == Some(true) && fwd_method.eq_ignore_ascii_case("OPTIONS")
+        {
+            let mut resp = StatusCode::OK.into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(resp);
+        }
+        if policy.action.eq_ignore_ascii_case("block") {
+            tracing::info!(host = fwd_host, uri = fwd_uri, "verify blocked by policy");
+            return Ok(verify_denied("forbidden"));
+        }
+    }
+
+    let now = crate::now();
+    let aud = policy.map(|p| p.effective_aud()).unwrap_or_else(|| {
+        crypto::hex(&crypto::token_hash(
+            fwd_host.to_ascii_lowercase().as_bytes(),
+        ))
+    });
+
+    // Cloudflare Access-style Service Token M2M authentication.
+    let st_id = header_str(&headers, &HeaderName::from_static("cf-access-client-id"));
+    let st_secret = header_str(
+        &headers,
+        &HeaderName::from_static("cf-access-client-secret"),
+    );
+    if let (Some(cid), Some(csecret)) = (st_id, st_secret) {
+        let secret_hash = crypto::hex(&crypto::token_hash(csecret.as_bytes()));
+        let Some(st) = app.store.verify_service_token(cid, &secret_hash, now)? else {
+            tracing::info!(
+                host = fwd_host,
+                client_id = cid,
+                "verify denied: invalid service token"
+            );
+            return Ok(unauthenticated(&app.cfg, &headers, fwd_host));
+        };
+        if let Some(policy) = policy {
+            let ctx = crate::config::AccessContext {
+                groups: &[],
+                email: "",
+                client_ip: &client_ip,
+                country: &client_country,
+                mtls_cn: client_mtls_cn.as_deref(),
+                service_token_id: Some(&st.client_id),
+            };
+            if !policy.evaluate(&ctx) {
+                tracing::info!(host = fwd_host, client_id = %st.client_id, "verify denied service token by policy");
+                return Ok(verify_denied("forbidden"));
+            }
+        }
+        let assertion = sign_access_assertion(
+            &app,
+            &aud,
+            "",
+            "",
+            "",
+            &[],
+            Some(&st.client_id),
+            policy.and_then(|p| p.session_duration_secs),
+            now,
+        )?;
+        let body = serde_json::json!({
+            "sub": "",
+            "common_name": st.client_id,
+            "type": "app",
+            "aud": [aud],
+        })
+        .to_string();
+        let mut resp =
+            (StatusCode::OK, [("content-type", "application/json")], body).into_response();
+        let h = resp.headers_mut();
+        h.insert(
+            HeaderName::from_static("remote-user"),
+            safe_header_value(&st.client_id),
+        );
+        h.insert(
+            HeaderName::from_static("cf-access-jwt-assertion"),
+            safe_header_value(&assertion),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(resp);
+    }
+
+    let user = if let Some((u, _token_hash)) = current_session(&app, &jar).await? {
+        u
+    } else if let Some(cf_cookie) = jar.get(CF_AUTH_COOKIE).map(|c| c.value())
+        && let Some(claims) = crate::issuer::jwt_verify_claims(&app.store, cf_cookie)
+        && let Some(sub) = claims.get("sub").and_then(|v| v.as_str())
+        && let Ok(Some(u)) = app.store.find_user(sub)
+        && u.enabled
+    {
+        let groups = app
+            .store
+            .list_groups_for_username(&u.username)
+            .unwrap_or_default();
+        let mfa_enabled = u.totp_enabled
+            || !app
+                .store
+                .webauthn_credentials_json(u.id)
+                .unwrap_or_default()
+                .is_empty();
+        crate::store::SessionUser {
+            id: u.id,
+            username: u.username,
+            display_name: u.display_name,
+            email: u.email,
+            groups,
+            mfa_enabled,
+            impersonator: String::new(),
+            ip: String::new(),
+            user_agent: String::new(),
+            created_at: claims.get("iat").and_then(|v| v.as_i64()).unwrap_or(now),
+        }
+    } else {
         return Ok(unauthenticated(&app.cfg, &headers, fwd_host));
     };
-    // Per-app policy: the host must be covered by a matching group, and
-    // optionally MFA (TOTP or passkey) must be enrolled.
-    let policy = app.cfg.policy_for(fwd_host);
     if let Some(policy) = policy {
-        let allowed = policy
-            .groups
-            .iter()
-            .any(|g| user.groups.iter().any(|ug| ug.eq_ignore_ascii_case(g)));
-        if !allowed {
+        if let Some(max_dur) = policy.session_duration_secs
+            && now.saturating_sub(user.created_at) > max_dur as i64
+        {
+            tracing::info!(
+                host = fwd_host,
+                user = %user.username,
+                "verify requires re-auth: app session_duration_secs exceeded"
+            );
+            return Ok(unauthenticated(&app.cfg, &headers, fwd_host));
+        }
+        let ctx = crate::config::AccessContext {
+            groups: &user.groups,
+            email: &user.email,
+            client_ip: &client_ip,
+            country: &client_country,
+            mtls_cn: client_mtls_cn.as_deref(),
+            service_token_id: None,
+        };
+        if !policy.evaluate(&ctx) {
             tracing::info!(host = fwd_host, user = %user.username, "verify denied by policy");
             return Ok(verify_denied("forbidden"));
         }
@@ -1633,6 +1992,17 @@ async fn verify(
         tracing::info!(host = fwd_host, user = %user.username, "verify denied: MFA required");
         return Ok(verify_denied("mfa_required"));
     }
+    let assertion = sign_access_assertion(
+        &app,
+        &aud,
+        &user.username,
+        &user.display_name,
+        &user.email,
+        &user.groups,
+        None,
+        policy.and_then(|p| p.session_duration_secs),
+        now,
+    )?;
     let groups = user.groups.join(",");
     // Identity travels in headers (Caddy-style proxies) and in a JSON body
     // (proxies whose subrequest client only exposes the body, e.g. HAProxy).
@@ -1661,7 +2031,120 @@ async fn verify(
         HeaderName::from_static("remote-groups"),
         safe_header_value(&groups),
     );
+    h.insert(
+        HeaderName::from_static("cf-access-jwt-assertion"),
+        safe_header_value(&assertion),
+    );
+    if !user.email.is_empty() {
+        h.insert(
+            HeaderName::from_static("cf-access-authenticated-user-email"),
+            safe_header_value(&user.email),
+        );
+    }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_access_assertion(
+    app: &App,
+    aud: &str,
+    sub: &str,
+    name: &str,
+    email: &str,
+    groups: &[String],
+    common_name: Option<&str>,
+    duration_secs: Option<u64>,
+    now: i64,
+) -> Result<String, AppError> {
+    let key = crate::issuer::ensure_jwt_key(&app.store)?;
+    let ttl = duration_secs
+        .map(|d| d as i64)
+        .unwrap_or_else(|| app.cfg.session_ttl_secs as i64)
+        .clamp(60, 86400);
+    let mut claims = serde_json::json!({
+        "iss": app.cfg.base_url(),
+        "aud": [aud],
+        "sub": sub,
+        "type": "app",
+        "iat": now,
+        "exp": now + ttl,
+    });
+    if !email.is_empty() {
+        claims["email"] = serde_json::json!(email);
+    }
+    if !name.is_empty() {
+        claims["name"] = serde_json::json!(name);
+    }
+    if !groups.is_empty() {
+        claims["groups"] = serde_json::json!(groups);
+    }
+    if let Some(cn) = common_name {
+        claims["common_name"] = serde_json::json!(cn);
+    }
+    crypto::jwt_sign(&key.seed, &claims)
+        .ok_or_else(|| AppError::from(anyhow::anyhow!("sign access assertion")))
+}
+
+#[derive(Deserialize)]
+struct AccessLogoutQuery {
+    #[serde(rename = "returnTo")]
+    return_to: Option<String>,
+}
+
+/// Cloudflare Access-compatible logout endpoint (`/cdn-cgi/access/logout`).
+async fn access_logout_get(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Query(q): Query<AccessLogoutQuery>,
+) -> Result<Response, AppError> {
+    if let Some((user, token_hash)) = current_session(&app, &jar).await? {
+        app.store.delete_session(&token_hash)?;
+        app.store.audit("logout", &user.username, "", "access")?;
+        crate::issuer::dispatch_backchannel_logout(&app, &user.username);
+    }
+    let jar = jar
+        .remove(unset_cookie(&app.cfg, app.cfg.cookie_name()))
+        .remove(unset_cookie(&app.cfg, CF_AUTH_COOKIE));
+    let rd = q
+        .return_to
+        .as_deref()
+        .map(|s| safe_rd(s, app.cfg.cookie_domain()))
+        .unwrap_or_else(|| "/login".to_string());
+    Ok((jar, Redirect::to(&rd)).into_response())
+}
+
+/// Cloudflare Access-compatible identity endpoint (`/cdn-cgi/access/get-identity`).
+async fn access_get_identity(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+) -> Result<Response, AppError> {
+    let Some((user, _)) = current_session(&app, &jar).await? else {
+        let mut resp = (
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthenticated" }).to_string(),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(resp);
+    };
+    let body = serde_json::json!({
+        "id": user.username,
+        "email": user.email,
+        "name": user.display_name,
+        "groups": user.groups,
+        "mfa_enabled": user.mfa_enabled,
+        "iat": user.created_at,
+    })
+    .to_string();
+    let mut resp = (StatusCode::OK, [("content-type", "application/json")], body).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
 }
 
@@ -1726,6 +2209,7 @@ fn unauthenticated(cfg: &Config, headers: &HeaderMap, fwd_host: &str) -> Respons
 
 async fn healthz(State(app): State<Arc<App>>) -> Result<Response, AppError> {
     app.store.ping()?;
+    app.cache.ping().map_err(AppError::from)?;
     Ok((StatusCode::OK, "ok").into_response())
 }
 

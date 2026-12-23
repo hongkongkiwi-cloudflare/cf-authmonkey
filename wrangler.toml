@@ -1,0 +1,54 @@
+# Cloudflare Workers + Containers deployment for AuthMonkey
+# Deploy with: npx wrangler deploy
+# Docs: https://developers.cloudflare.com/containers/
+
+name = "authmonkey"
+main = "cloudflare/worker.ts"
+compatibility_date = "2026-10-01"
+compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+
+# Standalone Rust container running AuthMonkey on port 7272
+[[containers]]
+class_name = "AuthMonkeyContainer"
+image = "./Dockerfile"
+max_instances = 4
+instance_type = "standard-1"
+
+[[durable_objects.bindings]]
+name = "AUTHMONKEY"
+class_name = "AuthMonkeyContainer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AuthMonkeyContainer"]
+
+# Cloudflare D1 database (SQLite at the edge)
+# Provision with: npx wrangler d1 create authmonkey
+[[d1_databases]]
+binding = "DB"
+database_name = "authmonkey"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+# Cloudflare KV namespace (optional distributed cache)
+# Provision with: npx wrangler kv namespace create AUTHMONKEY_KV
+[[kv_namespaces]]
+binding = "AUTHMONKEY_KV"
+id = "00000000000000000000000000000000"
+
+[vars]
+AUTHMONKEY_LISTEN = "0.0.0.0:7272"
+AUTHMONKEY_PUBLIC_URL = "https://auth.example.com"
+AUTHMONKEY_COOKIE_DOMAIN = "example.com"
+AUTHMONKEY_LOG_FORMAT = "json"
+# Point the container at Cloudflare D1 & KV via REST API:
+# AUTHMONKEY_DATABASE_URL = "d1://<account_id>/<database_id>"
+# AUTHMONKEY_CACHE__KV_ACCOUNT_ID = "<account_id>"
+# AUTHMONKEY_CACHE__KV_NAMESPACE_ID = "<kv_namespace_id>"
+# Optional Turnstile site key (set AUTHMONKEY_TURNSTILE_SECRET via `wrangler secret put`):
+# AUTHMONKEY_SECURITY__TURNSTILE__SITE_KEY = "0x4AAAAAAA..."
+# Set secrets via:
+#   npx wrangler secret put CLOUDFLARE_API_TOKEN
+#   npx wrangler secret put AUTHMONKEY_TURNSTILE_SECRET

@@ -14,8 +14,19 @@ pub struct Config {
     pub listen: String,
     /// SQLite database file (created and migrated on startup).
     pub database: PathBuf,
-    /// PostgreSQL connection URL. When set, overrides `database`.
+    /// Database connection URL (`postgres://`, `postgresql://`, `mysql://`, or `d1://`).
+    /// When set, overrides `database` (SQLite path).
     pub database_url: Option<String>,
+    /// Optional Cloudflare D1 REST API configuration (alternative to `d1://` URL).
+    #[serde(default)]
+    pub d1: Option<D1Config>,
+    /// Optional distributed cache/throttle backend (Redis or Cloudflare KV).
+    #[serde(default)]
+    pub cache: Option<CacheConfig>,
+    /// Global edge security controls: country allow/deny lists, IP allow/deny lists,
+    /// Cloudflare Turnstile CAPTCHA, and proxy header trust.
+    #[serde(default)]
+    pub security: SecurityConfig,
     /// Public base URL of the login portal, e.g. https://auth.example.com
     pub public_url: String,
     /// Parent domain shared by the portal and every app behind the gate.
@@ -114,6 +125,174 @@ pub struct OAuthClient {
     pub allow_client_credentials: Option<bool>,
     /// May call /introspect (set on resource servers such as MCP servers).
     pub allow_introspect: Option<bool>,
+    /// OIDC subject type: `"public"` (default) or `"pairwise"`.
+    #[serde(default)]
+    pub subject_type: Option<String>,
+    /// Optional OIDC Back-Channel Logout 1.0 URI notified on user logout.
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
+}
+
+/// Cloudflare D1 REST API configuration for running AuthMonkey against D1
+/// from a standalone container or edge environment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct D1Config {
+    pub account_id: String,
+    pub database_id: String,
+    /// Environment variable holding the Cloudflare API token (default: `CLOUDFLARE_API_TOKEN`).
+    pub api_token_env: Option<String>,
+    /// Optional API base URL override (for testing/local emulation).
+    pub api_base: Option<String>,
+}
+
+/// Distributed cache / rate-limit store (Redis or Cloudflare Workers KV).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// Redis connection URL (`redis://` or `rediss://`).
+    pub redis_url: Option<String>,
+    /// Cloudflare KV account ID (used with `kv_namespace_id`).
+    pub kv_account_id: Option<String>,
+    /// Cloudflare KV namespace ID.
+    pub kv_namespace_id: Option<String>,
+    /// Environment variable holding the Cloudflare API token (default: `CLOUDFLARE_API_TOKEN`).
+    pub kv_api_token_env: Option<String>,
+    /// Optional KV API base URL override (for testing).
+    pub kv_api_base: Option<String>,
+    /// Optional key prefix (default: `"authmonkey:"`).
+    pub key_prefix: Option<String>,
+}
+
+/// Optional Cloudflare Turnstile bot protection on login / magic-link / OTP / password-reset forms.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnstileConfig {
+    /// Enable Turnstile verification on auth forms (defaults to true when `site_key` is set).
+    pub enabled: Option<bool>,
+    /// Public Turnstile site key rendered in the widget.
+    pub site_key: String,
+    /// Environment variable holding the Turnstile secret key (default: `AUTHMONKEY_TURNSTILE_SECRET`).
+    pub secret_key_env: Option<String>,
+    /// Optional verification endpoint override (defaults to `https://challenges.cloudflare.com/turnstile/v0/siteverify`).
+    pub verify_url: Option<String>,
+}
+
+impl TurnstileConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(!self.site_key.trim().is_empty()) && !self.site_key.trim().is_empty()
+    }
+    pub fn secret_env_name(&self) -> &str {
+        self.secret_key_env
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("AUTHMONKEY_TURNSTILE_SECRET")
+    }
+    pub fn effective_verify_url(&self) -> &str {
+        self.verify_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("https://challenges.cloudflare.com/turnstile/v0/siteverify")
+    }
+}
+
+/// Global security controls applied at the HTTP boundary (country geo-fencing,
+/// IP allow/deny lists, Turnstile CAPTCHA, and mTLS header name).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// ISO 3166-1 alpha-2 country codes allowed (e.g. `["US", "HK", "SG"]`).
+    /// When non-empty, requests from any other country (or unknown country) are blocked with 403.
+    pub country_allowlist: Vec<String>,
+    /// ISO 3166-1 alpha-2 country codes denied (e.g. `["KP", "IR"]`). Checked before allowlist.
+    pub country_denylist: Vec<String>,
+    /// CIDR ranges or exact IPs allowed globally. When non-empty, other IPs are blocked with 403.
+    pub ip_allowlist: Vec<String>,
+    /// CIDR ranges or exact IPs denied globally. Checked before allowlist.
+    pub ip_denylist: Vec<String>,
+    /// Paths exempt from global IP/country blocking (defaults to `["/healthz", "/livez", "/readyz"]`).
+    pub bypass_paths: Vec<String>,
+    /// Trust `CF-Connecting-IP` and `CF-IPCountry` headers (default: true).
+    pub trust_cf_headers: Option<bool>,
+    /// Optional header containing verified mTLS client cert Common Name (default: `X-SSL-Client-CN`).
+    pub mtls_cn_header: Option<String>,
+    /// Optional Cloudflare Turnstile CAPTCHA configuration.
+    pub turnstile: Option<TurnstileConfig>,
+}
+
+impl SecurityConfig {
+    pub fn trust_cf_headers(&self) -> bool {
+        self.trust_cf_headers.unwrap_or(true)
+    }
+
+    pub fn mtls_header(&self) -> &str {
+        self.mtls_cn_header
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("x-ssl-client-cn")
+    }
+
+    pub fn turnstile_enabled(&self) -> bool {
+        self.turnstile.as_ref().is_some_and(|t| t.is_enabled())
+    }
+
+    pub fn turnstile_site_key(&self) -> &str {
+        self.turnstile
+            .as_ref()
+            .filter(|t| t.is_enabled())
+            .map(|t| t.site_key.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn is_bypass_path(&self, path: &str) -> bool {
+        if matches!(path, "/healthz" | "/livez" | "/readyz") {
+            return true;
+        }
+        self.bypass_paths
+            .iter()
+            .any(|p| path == p || path.starts_with(p))
+    }
+
+    /// Evaluate global IP & country allow/deny lists. Returns `Ok(())` if allowed,
+    /// or `Err(reason)` with a short audit reason if blocked.
+    pub fn check_access(&self, ip: &str, country: &str) -> Result<(), &'static str> {
+        if !self.ip_denylist.is_empty()
+            && !ip.is_empty()
+            && self.ip_denylist.iter().any(|c| cidr_matches(c, ip))
+        {
+            return Err("ip_denylisted");
+        }
+        if !self.ip_allowlist.is_empty()
+            && (ip.is_empty() || !self.ip_allowlist.iter().any(|c| cidr_matches(c, ip)))
+        {
+            return Err("ip_not_allowlisted");
+        }
+        let cc = country.trim().to_ascii_uppercase();
+        if !self.country_denylist.is_empty()
+            && !cc.is_empty()
+            && self
+                .country_denylist
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&cc))
+        {
+            return Err("country_denylisted");
+        }
+        if !self.country_allowlist.is_empty()
+            && (cc.is_empty()
+                || !self
+                    .country_allowlist
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&cc)))
+        {
+            return Err("country_not_allowlisted");
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_country_code(code: &str) -> bool {
+    let c = code.trim();
+    c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,14 +334,287 @@ pub struct OAuthSource {
     pub default_groups: Option<Vec<String>>,
 }
 
-/// Requests to `host` through the proxy require one of `groups`.
+/// A Cloudflare Access-style rule block used inside `include`, `require`, or `exclude`.
+/// Within a single rule, all populated conditions are OR'd (like CF Access rule selectors);
+/// across `require` rules all must match, across `include` rules at least one must match,
+/// and across `exclude` rules none may match.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolicyRule {
+    /// Matches any authenticated principal (user or service token).
+    pub everyone: bool,
+    /// Matches if the user belongs to any of these groups.
+    pub groups: Vec<String>,
+    /// Matches if the user's email matches any of these (case-insensitive).
+    pub emails: Vec<String>,
+    /// Matches if the user's email domain matches any of these (case-insensitive, e.g. `"example.com"`).
+    pub email_domains: Vec<String>,
+    /// Matches if the client IP falls within any of these CIDR ranges or exact IPs.
+    pub cidrs: Vec<String>,
+    /// Matches if the client country (`CF-IPCountry` / `X-Country-Code`) matches any of these ISO-3166-1 alpha-2 codes.
+    pub countries: Vec<String>,
+    /// Matches if the verified mTLS client certificate Common Name matches any of these values.
+    pub mtls_cn: Vec<String>,
+    /// Matches if authenticated via a service token whose `client_id` is listed here.
+    pub service_tokens: Vec<String>,
+    /// Matches if authenticated via any valid service token.
+    pub any_service_token: bool,
+}
+
+fn default_policy_action() -> String {
+    "allow".into()
+}
+
+/// Access policy for a host (exact or `*.domain.tld`) and optional path prefixes.
+/// Backwards-compatible with legacy `{ host, groups, require_mfa }` TOML entries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
     pub host: String,
+    /// Optional path prefixes (e.g. `["/api/public", "/health"]`). Empty matches all paths.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// `"allow"` (default), `"bypass"` (skip authentication), or `"block"` (always 403).
+    #[serde(default = "default_policy_action")]
+    pub action: String,
+    /// Legacy shorthand: treated as an `include` group rule when `include` is empty.
+    #[serde(default)]
     pub groups: Vec<String>,
+    /// Cloudflare Access-style Include rules (OR: at least one must match).
+    #[serde(default)]
+    pub include: Vec<PolicyRule>,
+    /// Cloudflare Access-style Require rules (AND: every rule must match).
+    #[serde(default)]
+    pub require: Vec<PolicyRule>,
+    /// Cloudflare Access-style Exclude rules (NOT: if any matches, access is denied).
+    #[serde(default)]
+    pub exclude: Vec<PolicyRule>,
     /// Require TOTP/passkey MFA for this host (defaults to global `require_mfa`).
     #[serde(default)]
     pub require_mfa: Option<bool>,
+    /// Per-application session duration in seconds (forces re-auth if session is older).
+    #[serde(default)]
+    pub session_duration_secs: Option<u64>,
+    /// Bypass authentication for CORS preflight `OPTIONS` requests.
+    #[serde(default)]
+    pub cors_preflight_bypass: Option<bool>,
+    /// Optional Cloudflare Access Application Audience (`aud`) tag. Defaults to SHA-256 of `host`.
+    #[serde(default)]
+    pub aud: Option<String>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            paths: Vec::new(),
+            action: default_policy_action(),
+            groups: Vec::new(),
+            include: Vec::new(),
+            require: Vec::new(),
+            exclude: Vec::new(),
+            require_mfa: None,
+            session_duration_secs: None,
+            cors_preflight_bypass: None,
+            aud: None,
+        }
+    }
+}
+
+/// Caller context evaluated against a `Policy` during `/api/verify`.
+pub struct AccessContext<'a> {
+    pub groups: &'a [String],
+    pub email: &'a str,
+    pub client_ip: &'a str,
+    pub country: &'a str,
+    pub mtls_cn: Option<&'a str>,
+    pub service_token_id: Option<&'a str>,
+}
+
+impl PolicyRule {
+    pub fn matches(&self, ctx: &AccessContext<'_>) -> bool {
+        if self.everyone {
+            return true;
+        }
+        if self.any_service_token && ctx.service_token_id.is_some() {
+            return true;
+        }
+        if let Some(st_id) = ctx.service_token_id
+            && self.service_tokens.iter().any(|s| s == st_id)
+        {
+            return true;
+        }
+        if !self.groups.is_empty()
+            && self
+                .groups
+                .iter()
+                .any(|g| ctx.groups.iter().any(|ug| ug.eq_ignore_ascii_case(g)))
+        {
+            return true;
+        }
+        if !ctx.email.is_empty() {
+            if self
+                .emails
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(ctx.email))
+            {
+                return true;
+            }
+            if let Some((_, domain)) = ctx.email.rsplit_once('@')
+                && self
+                    .email_domains
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(domain))
+            {
+                return true;
+            }
+        }
+        if !ctx.client_ip.is_empty() && self.cidrs.iter().any(|c| cidr_matches(c, ctx.client_ip)) {
+            return true;
+        }
+        if !ctx.country.is_empty()
+            && self
+                .countries
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(ctx.country))
+        {
+            return true;
+        }
+        if let Some(cn) = ctx.mtls_cn
+            && !cn.is_empty()
+            && self.mtls_cn.iter().any(|m| m.eq_ignore_ascii_case(cn))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+impl Policy {
+    pub fn effective_aud(&self) -> String {
+        if let Some(a) = self.aud.as_deref().filter(|s| !s.trim().is_empty()) {
+            return a.to_string();
+        }
+        crate::crypto::hex(&crate::crypto::token_hash(
+            self.host.to_ascii_lowercase().as_bytes(),
+        ))
+    }
+
+    /// Evaluate Cloudflare Access Include / Require / Exclude semantics.
+    pub fn evaluate(&self, ctx: &AccessContext<'_>) -> bool {
+        if self.exclude.iter().any(|r| r.matches(ctx)) {
+            return false;
+        }
+        if !self.require.iter().all(|r| r.matches(ctx)) {
+            return false;
+        }
+        if !self.include.is_empty() {
+            return self.include.iter().any(|r| r.matches(ctx));
+        }
+        if !self.groups.is_empty() {
+            // Legacy shorthand: requires user to be in one of `groups`.
+            return self
+                .groups
+                .iter()
+                .any(|g| ctx.groups.iter().any(|ug| ug.eq_ignore_ascii_case(g)));
+        }
+        true
+    }
+}
+
+/// Validate a CIDR range (e.g. `"10.0.0.0/8"`, `"2001:db8::/32"`) or exact IP literal.
+pub fn valid_cidr(s: &str) -> bool {
+    parse_cidr(s).is_some()
+}
+
+fn parse_cidr(s: &str) -> Option<(std::net::IpAddr, u8)> {
+    let s = s.trim();
+    if let Some((ip_s, prefix_s)) = s.split_once('/') {
+        let ip: std::net::IpAddr = ip_s.parse().ok()?;
+        let prefix: u8 = prefix_s.parse().ok()?;
+        let max = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max {
+            return None;
+        }
+        Some((ip, prefix))
+    } else {
+        let ip: std::net::IpAddr = s.parse().ok()?;
+        let max = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        Some((ip, max))
+    }
+}
+
+/// Check whether `ip_str` falls within `cidr` (IPv4 or IPv6).
+pub fn cidr_matches(cidr: &str, ip_str: &str) -> bool {
+    let Some((net, prefix)) = parse_cidr(cidr) else {
+        return false;
+    };
+    let Ok(ip) = ip_str.trim().parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match (net, ip) {
+        (std::net::IpAddr::V4(n), std::net::IpAddr::V4(a)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(n) & mask) == (u32::from(a) & mask)
+        }
+        (std::net::IpAddr::V6(n), std::net::IpAddr::V6(a)) => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            (u128::from(n) & mask) == (u128::from(a) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn host_match_rank(pattern: &str, host: &str) -> Option<usize> {
+    let pat = pattern.to_ascii_lowercase();
+    if pat == host {
+        return Some(2);
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        // Matches `sub.example.com` (and deeper) for `*.example.com`, not bare `example.com`.
+        if host.len() > suffix.len() + 1
+            && host.ends_with(suffix)
+            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+        {
+            return Some(1);
+        }
+    }
+    None
+}
+
+fn path_match_specificity(paths: &[String], req_path: &str) -> Option<usize> {
+    if paths.is_empty() {
+        return Some(0);
+    }
+    let clean_path = req_path.split('?').next().unwrap_or(req_path);
+    let mut best: Option<usize> = None;
+    for raw in paths {
+        let p = raw.trim();
+        let matched = if let Some(prefix) = p.strip_suffix('*') {
+            clean_path.starts_with(prefix)
+        } else if p == "/" {
+            true
+        } else {
+            clean_path == p
+                || (clean_path.starts_with(p) && clean_path.as_bytes().get(p.len()) == Some(&b'/'))
+        };
+        if matched {
+            let len = p.len();
+            best = Some(best.map_or(len, |b| b.max(len)));
+        }
+    }
+    best
 }
 
 impl Default for Config {
@@ -171,6 +623,9 @@ impl Default for Config {
             listen: "127.0.0.1:7272".into(),
             database: PathBuf::from("authmonkey.db"),
             database_url: None,
+            d1: None,
+            cache: None,
+            security: SecurityConfig::default(),
             public_url: "http://127.0.0.1:7272".into(),
             cookie_domain: None,
             session_ttl_secs: 12 * 3600,
@@ -246,8 +701,35 @@ impl Config {
         if let Some(url) = &self.database_url
             && !url.starts_with("postgres://")
             && !url.starts_with("postgresql://")
+            && !url.starts_with("mysql://")
+            && !url.starts_with("d1://")
         {
-            anyhow::bail!("database_url must be a postgres:// or postgresql:// URL");
+            anyhow::bail!(
+                "database_url must be a postgres://, postgresql://, mysql://, or d1:// URL"
+            );
+        }
+        for c in self
+            .security
+            .ip_allowlist
+            .iter()
+            .chain(&self.security.ip_denylist)
+        {
+            if !valid_cidr(c) {
+                anyhow::bail!("security IP list contains invalid CIDR: {:?}", c);
+            }
+        }
+        for cc in self
+            .security
+            .country_allowlist
+            .iter()
+            .chain(&self.security.country_denylist)
+        {
+            if !valid_country_code(cc) {
+                anyhow::bail!(
+                    "security country list contains invalid ISO-3166-1 alpha-2 code: {:?}",
+                    cc
+                );
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for s in &self.sources {
@@ -281,15 +763,54 @@ impl Config {
         }
         for p in &self.policies {
             let host = p.host.to_ascii_lowercase();
-            if host.is_empty() || !host.contains('.') {
-                anyhow::bail!("policy host must be a DNS name, got {:?}", p.host);
+            let valid_host = if let Some(suffix) = host.strip_prefix("*.") {
+                !suffix.is_empty() && suffix.contains('.') && !suffix.contains('*')
+            } else {
+                !host.is_empty() && host.contains('.') && !host.contains('*')
+            };
+            if !valid_host {
+                anyhow::bail!(
+                    "policy host must be a DNS name or *.domain, got {:?}",
+                    p.host
+                );
             }
-            if p.groups.is_empty() {
-                anyhow::bail!("policy for {} needs at least one group", p.host);
+            if !matches!(p.action.as_str(), "allow" | "bypass" | "block") {
+                anyhow::bail!(
+                    "policy for {} has invalid action {:?} (expected allow, bypass, or block)",
+                    p.host,
+                    p.action
+                );
+            }
+            if p.action == "allow" && p.groups.is_empty() && p.include.is_empty() {
+                anyhow::bail!(
+                    "policy for {} needs at least one group or include rule",
+                    p.host
+                );
             }
             for g in &p.groups {
                 if !valid_group_name(g) {
                     anyhow::bail!("policy for {} has an invalid group: {:?}", p.host, g);
+                }
+            }
+            for rule in p.include.iter().chain(&p.require).chain(&p.exclude) {
+                for g in &rule.groups {
+                    if !valid_group_name(g) {
+                        anyhow::bail!("policy for {} has an invalid group: {:?}", p.host, g);
+                    }
+                }
+                for c in &rule.cidrs {
+                    if !valid_cidr(c) {
+                        anyhow::bail!("policy for {} has an invalid CIDR: {:?}", p.host, c);
+                    }
+                }
+                for cc in &rule.countries {
+                    if !valid_country_code(cc) {
+                        anyhow::bail!(
+                            "policy for {} has an invalid country code: {:?}",
+                            p.host,
+                            cc
+                        );
+                    }
                 }
             }
         }
@@ -353,10 +874,27 @@ impl Config {
 
     /// Policy for a proxy host (port stripped, case-insensitive).
     pub fn policy_for(&self, host: &str) -> Option<&Policy> {
+        self.policy_for_request(host, "/")
+    }
+
+    /// Best matching policy for `(host, path)`: exact host beats wildcard `*.domain`,
+    /// then longest matching path prefix wins.
+    pub fn policy_for_request(&self, host: &str, path: &str) -> Option<&Policy> {
         let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-        self.policies
-            .iter()
-            .find(|p| p.host.eq_ignore_ascii_case(&host))
+        let mut best: Option<((usize, usize), &Policy)> = None;
+        for p in &self.policies {
+            let Some(h_rank) = host_match_rank(&p.host, &host) else {
+                continue;
+            };
+            let Some(p_spec) = path_match_specificity(&p.paths, path) else {
+                continue;
+            };
+            let score = (h_rank, p_spec);
+            if best.is_none_or(|(b_score, _)| score > b_score) {
+                best = Some((score, p));
+            }
+        }
+        best.map(|(_, p)| p)
     }
 
     pub fn magic_enabled(&self) -> bool {

@@ -15,6 +15,10 @@
   <input id="username" type="text" name="username" autocomplete="username" required autofocus>
   <label for="password">Password</label>
   <input id="password" type="password" name="password" autocomplete="current-password" required>
+  {% if !turnstile_site_key.is_empty() %}
+  <div class="cf-turnstile" data-sitekey="{{ turnstile_site_key }}"></div>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+  {% endif %}
   <button type="submit">Sign in</button>
 </form>
 {% if !sources.is_empty() %}

@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod api;
 pub mod backend;
+pub mod cache;
 pub mod cli;
 pub mod config;
 pub mod crypto;
@@ -9,6 +10,7 @@ pub mod issuer;
 pub mod oauth;
 pub mod passkey;
 pub mod password;
+pub mod security;
 pub mod selfservice;
 pub mod smtp;
 pub mod store;

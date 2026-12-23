@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Applications{% endblock %}
+{% block content %}
+<h1>Applications</h1>
+<p class="muted">Signed in as <strong>{{ username }}</strong> · <a href="/account">Account</a> · <a href="/logout">Sign out</a></p>
+{% if apps.is_empty() %}
+<p class="muted">No applications are configured for your account yet.</p>
+{% else %}
+<div class="app-grid">
+  {% for a in apps %}
+  <a class="oauth" href="{{ a.url }}">
+    <strong>{{ a.host }}</strong>
+    {% if a.require_mfa %}<span class="muted small"> (MFA)</span>{% endif %}
+  </a>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

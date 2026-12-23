@@ -453,9 +453,16 @@ To build from source on FreeBSD/OPNsense:
 - **Manual service deploy (without plugin)**: follow
   [`deploy/README.md`](deploy/README.md).
 
-## TrueNAS / Docker
+## TrueNAS / Docker / Cloudflare Native
 
-Also packaged as a TrueNAS SCALE app in [`truenas-packages`](https://github.com/hongkongkiwi-selfhosted/truenas-packages/tree/main/apps/authmonkey): container image `ghcr.io/hongkongkiwi-selfhosted/opnsense-os-authmonkey` built from this repository's `Dockerfile`.
+- **Standalone Container**: `Dockerfile` + `docker-compose.yml` with optional profiles (`postgres`, `mysql`, `redis`). Also packaged as a TrueNAS SCALE app in [`truenas-packages`](https://github.com/hongkongkiwi-selfhosted/truenas-packages/tree/main/apps/authmonkey): container image `ghcr.io/hongkongkiwi-selfhosted/opnsense-os-authmonkey`.
+- **Cloudflare Native (Workers + Containers + D1 + KV)**: [`wrangler.toml`](wrangler.toml) and [`cloudflare/worker.ts`](cloudflare/worker.ts) deploy AuthMonkey on Cloudflare Containers backed by Cloudflare D1 (`d1://<account_id>/<database_id>` or `[d1]`) and Cloudflare KV (`[cache]`).
+- **Database Backends**: SQLite (default), PostgreSQL (`postgres://...`), MySQL / MariaDB (`mysql://...`), or Cloudflare D1 (`d1://...` / `[d1]`).
+- **Distributed Cache / Rate-Limit Backends**: Optional Redis (`redis://...`) or Cloudflare KV (`[cache]`).
+- **Perimeter Security (`[security]`)**: Global and per-policy country allowlist/denylist (`CF-IPCountry`, `X-Country-Code`, `X-Geo-Country`), IP/CIDR allowlist/denylist (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`), mTLS client certificate CN matching, and optional Cloudflare Turnstile verification on `/login`.
+- **Cloudflare Access Parity**: `CF_Authorization` cookie + `CF-Access-Jwt-Assertion` / `CF-Access-Authenticated-User-Email` headers, `/cdn-cgi/access/{certs,logout,get-identity}`, M2M Service Tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) with Admin UI (`/admin#service-tokens`) & REST API (`/api/admin/v1/service-tokens`), and `/apps` Application Launcher.
+- **MCP OAuth 2.1 / OIDC Extras**: CORS headers + `OPTIONS` preflight on discovery/token/DCR/JWKS endpoints, RFC 9728 sub-path `/.well-known/oauth-protected-resource/{*path}`, RFC 9126 `/par`, RFC 9207 `iss`, RFC 8252 dynamic loopback redirect ports, OIDC `at_hash` + `auth_time`, pairwise `sub`, RP-Initiated Logout (`id_token_hint`), and OIDC Back-Channel Logout 1.0.
+- See [`authmonkey.example.toml`](authmonkey.example.toml) for a complete reference config.
 
 ## Related OPNsense Plugins
 

@@ -620,6 +620,7 @@ fn config_validation_allows_ip_domains_and_checks_policy_hosts() {
         host: "App.Example.com".into(),
         groups: vec!["staff".into()],
         require_mfa: None,
+        ..Default::default()
     }];
     assert!(cfg.validate().is_ok());
     assert!(cfg.policy_for("app.example.com:443").is_some());
@@ -638,6 +639,7 @@ async fn policy_requires_group_for_host() {
         host: "private.example.com".into(),
         groups: vec!["staff".into()],
         require_mfa: None,
+        ..Default::default()
     }];
     let store = Arc::new(Store::open(&cfg.database).unwrap());
     let hash = crypto::hash_password(b"correct horse battery").unwrap();
@@ -896,6 +898,8 @@ async fn oauth_issuer_flow_for_mcp_clients() {
         scopes: None,
         allow_client_credentials: Some(false),
         allow_introspect: Some(true),
+        subject_type: None,
+        backchannel_logout_uri: None,
     }];
     unsafe {
         std::env::set_var("GK_TEST_MCP_SECRET", "mcp-secret-1");
@@ -1441,6 +1445,8 @@ async fn admin_console_gate_groups_and_clients() {
         scopes: None,
         allow_client_credentials: Some(false),
         allow_introspect: Some(true),
+        subject_type: None,
+        backchannel_logout_uri: None,
     }];
     unsafe { std::env::set_var("AM_ADMIN_TEST_SECRET", "mcp-secret-admin-test") };
     let store = Arc::new(Store::open(&cfg.database).unwrap());
@@ -1609,6 +1615,8 @@ async fn oidc_id_token_and_userinfo() {
         ]),
         allow_client_credentials: Some(false),
         allow_introspect: Some(false),
+        subject_type: None,
+        backchannel_logout_uri: None,
     }];
     let store = Arc::new(Store::open(&cfg.database).unwrap());
     let hash = crypto::hash_password(b"correct horse battery").unwrap();
@@ -1732,6 +1740,8 @@ async fn authorize_rejects_scope_beyond_client() {
         scopes: Some(vec!["mcp".into()]),
         allow_client_credentials: Some(false),
         allow_introspect: Some(false),
+        subject_type: None,
+        backchannel_logout_uri: None,
     }];
     let store = Arc::new(Store::open(&cfg.database).unwrap());
     let hash = crypto::hash_password(b"correct horse battery").unwrap();
@@ -3457,4 +3467,1038 @@ async fn invitation_and_required_actions_flow() {
     .await;
     assert!(resp.status().is_redirection());
     assert!(store.list_required_actions(invitee.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn oauth21_par_prompt_max_age_at_jwt_groups_and_resource_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    let secret = "par-client-secret-123";
+    let secret_env = "AUTHMONKEY_TEST_PAR_SECRET";
+    unsafe { std::env::set_var(secret_env, secret) };
+    cfg.clients.push(authmonkey::config::OAuthClient {
+        id: "par-app".into(),
+        name: "PAR App".into(),
+        secret_env: Some(secret_env.into()),
+        redirect_uris: vec!["https://client.example.com/cb".into()],
+        scopes: Some(vec![
+            "openid".into(),
+            "profile".into(),
+            "email".into(),
+            "groups".into(),
+            "offline_access".into(),
+        ]),
+        allow_client_credentials: Some(false),
+        allow_introspect: Some(false),
+        subject_type: None,
+        backchannel_logout_uri: None,
+    });
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    store.add_group("alice", "admins").unwrap();
+    store.add_group("alice", "devs").unwrap();
+    let app = web::build_app(cfg, Arc::clone(&store)).unwrap();
+    let router = web::router(app);
+
+    // 1. Discovery + RFC 9728 Protected Resource Metadata.
+    let meta: serde_json::Value = serde_json::from_str(
+        &body_string(send(&router, "GET", "/.well-known/openid-configuration", &[], "").await)
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        meta["pushed_authorization_request_endpoint"],
+        "http://127.0.0.1:7272/par"
+    );
+    assert_eq!(meta["authorization_response_iss_parameter_supported"], true);
+    assert!(
+        meta["scopes_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "groups")
+    );
+    assert!(
+        meta["scopes_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "offline_access")
+    );
+
+    let prm: serde_json::Value = serde_json::from_str(
+        &body_string(
+            send(
+                &router,
+                "GET",
+                "/.well-known/oauth-protected-resource",
+                &[],
+                "",
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(prm["resource"], "http://127.0.0.1:7272");
+    assert_eq!(prm["authorization_servers"][0], "http://127.0.0.1:7272");
+
+    // 2. Push Authorization Request (RFC 9126).
+    let (verifier, challenge) = pkce_pair();
+    let redirect = "https%3A%2F%2Fclient.example.com%2Fcb";
+    let par_body = format!(
+        "client_id=par-app&client_secret={secret}&redirect_uri={redirect}&response_type=code&scope=openid%20profile%20email%20groups%20offline_access&code_challenge={challenge}&code_challenge_method=S256&state=st-par&nonce=n-par"
+    );
+    let par_resp = send(
+        &router,
+        "POST",
+        "/par",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &par_body,
+    )
+    .await;
+    assert_eq!(par_resp.status(), StatusCode::CREATED);
+    let par_json: serde_json::Value = serde_json::from_str(&body_string(par_resp).await).unwrap();
+    let request_uri = par_json["request_uri"].as_str().unwrap().to_string();
+    assert!(request_uri.starts_with("urn:ietf:params:oauth:request_uri:"));
+    assert_eq!(par_json["expires_in"], 90);
+
+    // 3. Create session & grant consent so PAR authorize immediately issues code with RFC 9207 `iss`.
+    let alice = store.find_user("alice").unwrap().unwrap();
+    let session = crypto::random_token().unwrap();
+    let now = authmonkey::now();
+    store
+        .create_session(alice.id, &crypto::token_hash(&session), now - 120, 3600)
+        .unwrap();
+    let cookie = format!("am_session={}", crypto::hex(&session));
+    store
+        .grant_consent(
+            alice.id,
+            "par-app",
+            &[
+                "openid".into(),
+                "profile".into(),
+                "email".into(),
+                "groups".into(),
+                "offline_access".into(),
+            ],
+        )
+        .unwrap();
+
+    let encoded_uri = request_uri.replace(':', "%3A");
+    let auth_resp = send(
+        &router,
+        "GET",
+        &format!("/authorize?client_id=par-app&request_uri={encoded_uri}"),
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(auth_resp.status(), StatusCode::SEE_OTHER);
+    let loc = auth_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(loc.contains("code="), "loc={loc}");
+    assert!(loc.contains("state=st-par"), "loc={loc}");
+    assert!(
+        loc.contains("iss=http%3A//127.0.0.1%3A7272")
+            || loc.contains("iss=http%3A%2F%2F127.0.0.1%3A7272"),
+        "RFC 9207 iss missing: loc={loc}"
+    );
+
+    // Single-use PAR: reusing the same request_uri must fail.
+    let replay_resp = send(
+        &router,
+        "GET",
+        &format!("/authorize?client_id=par-app&request_uri={encoded_uri}"),
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(replay_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Exchange code -> verify `at+jwt` header on access token and `groups` claim on ID token + /userinfo.
+    let code = loc
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let tok_resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &format!(
+            "grant_type=authorization_code&code={code}&redirect_uri={redirect}&client_id=par-app&client_secret={secret}&code_verifier={verifier}"
+        ),
+    )
+    .await;
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok: serde_json::Value = serde_json::from_str(&body_string(tok_resp).await).unwrap();
+    let access_token = tok["access_token"].as_str().unwrap();
+    let id_token = tok["id_token"].as_str().unwrap();
+
+    // Decode JWT headers to verify RFC 9068 `typ: "at+jwt"` vs OIDC `typ: "JWT"`.
+    use base64::Engine as _;
+    let at_hdr_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(access_token.split('.').next().unwrap())
+        .unwrap();
+    let at_hdr: serde_json::Value = serde_json::from_slice(&at_hdr_bytes).unwrap();
+    assert_eq!(at_hdr["typ"], "at+jwt");
+
+    let id_hdr_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(id_token.split('.').next().unwrap())
+        .unwrap();
+    let id_hdr: serde_json::Value = serde_json::from_slice(&id_hdr_bytes).unwrap();
+    assert_eq!(id_hdr["typ"], "JWT");
+
+    let id_claims_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(id_token.split('.').nth(1).unwrap())
+        .unwrap();
+    let id_claims: serde_json::Value = serde_json::from_slice(&id_claims_bytes).unwrap();
+    assert_eq!(id_claims["groups"], serde_json::json!(["admins", "devs"]));
+
+    // /userinfo includes groups when groups scope is granted.
+    let ui_resp = send(
+        &router,
+        "GET",
+        "/userinfo",
+        &[("authorization", &format!("Bearer {access_token}"))],
+        "",
+    )
+    .await;
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let ui: serde_json::Value = serde_json::from_str(&body_string(ui_resp).await).unwrap();
+    assert_eq!(ui["groups"], serde_json::json!(["admins", "devs"]));
+
+    // 4. OIDC prompt & max_age behaviors.
+    // prompt=none without session -> redirect with error=login_required + iss.
+    let p_none_unauth = send(
+        &router,
+        "GET",
+        &format!(
+            "/authorize?client_id=par-app&redirect_uri={redirect}&response_type=code&scope=openid&code_challenge={challenge}&code_challenge_method=S256&prompt=none&state=s1"
+        ),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(p_none_unauth.status(), StatusCode::SEE_OTHER);
+    let p_none_loc = p_none_unauth
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        p_none_loc.contains("error=login_required"),
+        "loc={p_none_loc}"
+    );
+    assert!(p_none_loc.contains("iss="), "loc={p_none_loc}");
+
+    // prompt=none with session older than max_age=30 -> error=login_required.
+    let p_max_age = send(
+        &router,
+        "GET",
+        &format!(
+            "/authorize?client_id=par-app&redirect_uri={redirect}&response_type=code&scope=openid&code_challenge={challenge}&code_challenge_method=S256&prompt=none&max_age=30"
+        ),
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(p_max_age.status(), StatusCode::SEE_OTHER);
+    assert!(
+        p_max_age
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("error=login_required")
+    );
+
+    // prompt=consent with already-granted consent -> renders consent page (200 OK).
+    let p_consent = send(
+        &router,
+        "GET",
+        &format!(
+            "/authorize?client_id=par-app&redirect_uri={redirect}&response_type=code&scope=openid&code_challenge={challenge}&code_challenge_method=S256&prompt=consent"
+        ),
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(p_consent.status(), StatusCode::OK);
+
+    // prompt=login -> redirects to /login?reauth=1&rd=... (and /login?reauth=1 renders login form even with active session).
+    let p_login = send(
+        &router,
+        "GET",
+        &format!(
+            "/authorize?client_id=par-app&redirect_uri={redirect}&response_type=code&scope=openid&code_challenge={challenge}&code_challenge_method=S256&prompt=login"
+        ),
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(p_login.status(), StatusCode::SEE_OTHER);
+    let login_loc = p_login
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        login_loc.starts_with("/login?reauth=1&rd="),
+        "loc={login_loc}"
+    );
+    let reauth_page = send(
+        &router,
+        "GET",
+        login_loc,
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(reauth_page.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cloudflare_access_policies_service_tokens_assertions_and_endpoints() {
+    use authmonkey::config::{Policy, PolicyRule};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.policies = vec![
+        // Bypass public path on app.example.com
+        Policy {
+            host: "app.example.com".into(),
+            paths: vec!["/public/*".into()],
+            action: "bypass".into(),
+            ..Default::default()
+        },
+        // Block admin secret path
+        Policy {
+            host: "app.example.com".into(),
+            paths: vec!["/blocked/*".into()],
+            action: "block".into(),
+            ..Default::default()
+        },
+        // Main app policy: Include domain OR service token, Require CIDR, Exclude contractor email, CORS preflight bypass, 600s session
+        Policy {
+            host: "app.example.com".into(),
+            action: "allow".into(),
+            include: vec![PolicyRule {
+                email_domains: vec!["example.com".into()],
+                any_service_token: true,
+                ..Default::default()
+            }],
+            require: vec![PolicyRule {
+                cidrs: vec!["10.0.0.0/8".into(), "2001:db8::/32".into()],
+                ..Default::default()
+            }],
+            exclude: vec![PolicyRule {
+                emails: vec!["contractor@example.com".into()],
+                ..Default::default()
+            }],
+            cors_preflight_bypass: Some(true),
+            session_duration_secs: Some(600),
+            aud: Some("custom-app-aud-tag".into()),
+            ..Default::default()
+        },
+        // Wildcard fallback for *.example.com
+        Policy {
+            host: "*.example.com".into(),
+            groups: vec!["staff".into()],
+            ..Default::default()
+        },
+    ];
+    assert!(cfg.validate().is_ok());
+
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    store.add_group("alice", "admins").unwrap();
+    store.add_group("alice", "staff").unwrap();
+    store
+        .create_user("contractor", &hash, "Contractor", "contractor@example.com")
+        .unwrap();
+    let app = web::build_app(cfg, Arc::clone(&store)).unwrap();
+    let router = web::router(app);
+
+    // 1. Bypass policy allows unauthenticated access to /public/health.
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-uri", "/public/health"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 2. CORS preflight OPTIONS bypasses auth on app.example.com.
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-uri", "/api/data"),
+            ("x-forwarded-method", "OPTIONS"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 3. Block policy denies even authenticated users.
+    let alice = store.find_user("alice").unwrap().unwrap();
+    let now = authmonkey::now();
+    let alice_tok = crypto::random_token().unwrap();
+    store
+        .create_session(alice.id, &crypto::token_hash(&alice_tok), now, 3600)
+        .unwrap();
+    let alice_cookie = format!("am_session={}", crypto::hex(&alice_tok));
+
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-uri", "/blocked/secret"),
+            ("x-forwarded-for", "10.1.2.3"),
+            ("cookie", alice_cookie.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Require CIDR rule: outside 10.0.0.0/8 is denied, inside is allowed + gets Cf-Access-Jwt-Assertion.
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-uri", "/dashboard"),
+            ("x-forwarded-for", "192.168.1.5"),
+            ("cookie", alice_cookie.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-uri", "/dashboard"),
+            ("x-forwarded-for", "10.20.30.40"),
+            ("cookie", alice_cookie.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("cf-access-authenticated-user-email")
+            .unwrap(),
+        "alice@example.com"
+    );
+    let assertion = resp
+        .headers()
+        .get("cf-access-jwt-assertion")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    // Verify assertion JWT payload and /cdn-cgi/access/certs JWKS endpoint.
+    let certs: serde_json::Value = serde_json::from_str(
+        &body_string(send(&router, "GET", "/cdn-cgi/access/certs", &[], "").await).await,
+    )
+    .unwrap();
+    assert!(!certs["keys"].as_array().unwrap().is_empty());
+    use base64::Engine as _;
+    let claims_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(assertion.split('.').nth(1).unwrap())
+        .unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&claims_bytes).unwrap();
+    assert_eq!(claims["aud"], serde_json::json!(["custom-app-aud-tag"]));
+    assert_eq!(claims["email"], "alice@example.com");
+    assert_eq!(claims["type"], "app");
+
+    // 5. Exclude rule denies contractor@example.com even from 10.0.0.0/8.
+    let contractor = store.find_user("contractor").unwrap().unwrap();
+    let c_tok = crypto::random_token().unwrap();
+    store
+        .create_session(contractor.id, &crypto::token_hash(&c_tok), now, 3600)
+        .unwrap();
+    let c_cookie = format!("am_session={}", crypto::hex(&c_tok));
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-for", "10.1.1.1"),
+            ("cookie", c_cookie.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 6. Wildcard host *.example.com matches sub.example.com.
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "sub.example.com"),
+            ("cookie", alice_cookie.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 7. Per-app session_duration_secs (600s): older session rejected with 401.
+    let old_tok = crypto::random_token().unwrap();
+    store
+        .create_session(alice.id, &crypto::token_hash(&old_tok), now - 900, 3600)
+        .unwrap();
+    let old_cookie = format!("am_session={}", crypto::hex(&old_tok));
+    let resp = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-for", "10.1.1.1"),
+            ("cookie", old_cookie.as_str()),
+            ("accept", "application/json"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 8. Admin API Service Token CRUD + M2M /verify auth with CF-Access-Client-Id/Secret.
+    let (_, api_tok) = store.create_api_token("ci", "admin", "alice", 0).unwrap();
+    let auth_hdr = format!("Bearer {api_tok}");
+    let create_st = send(
+        &router,
+        "POST",
+        "/api/admin/v1/service-tokens",
+        &[
+            ("authorization", auth_hdr.as_str()),
+            ("content-type", "application/json"),
+        ],
+        r#"{"name":"ci-runner","expires_in_days":30}"#,
+    )
+    .await;
+    assert_eq!(create_st.status(), StatusCode::CREATED);
+    let st_json: serde_json::Value = serde_json::from_str(&body_string(create_st).await).unwrap();
+    let st_id_num = st_json["id"].as_i64().unwrap();
+    let st_client_id = st_json["client_id"].as_str().unwrap();
+    let st_client_secret = st_json["client_secret"].as_str().unwrap();
+
+    // Service token passes /verify when matching IPv6 CIDR in Require rule.
+    let st_verify = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-for", "2001:db8::42"),
+            ("cf-access-client-id", st_client_id),
+            ("cf-access-client-secret", st_client_secret),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_verify.status(), StatusCode::OK);
+    assert!(st_verify.headers().contains_key("cf-access-jwt-assertion"));
+    let st_body: serde_json::Value = serde_json::from_str(&body_string(st_verify).await).unwrap();
+    assert_eq!(st_body["common_name"], st_client_id);
+
+    // Revoke service token -> /verify rejects it.
+    let del_st = send(
+        &router,
+        "DELETE",
+        &format!("/api/admin/v1/service-tokens/{st_id_num}"),
+        &[("authorization", auth_hdr.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(del_st.status(), StatusCode::OK);
+    let st_verify_after = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("x-forwarded-for", "2001:db8::42"),
+            ("cf-access-client-id", st_client_id),
+            ("cf-access-client-secret", st_client_secret),
+            ("accept", "application/json"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_verify_after.status(), StatusCode::UNAUTHORIZED);
+
+    // 9. /cdn-cgi/access/get-identity and /cdn-cgi/access/logout.
+    let ident = send(
+        &router,
+        "GET",
+        "/cdn-cgi/access/get-identity",
+        &[("cookie", alice_cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(ident.status(), StatusCode::OK);
+    let ident_json: serde_json::Value = serde_json::from_str(&body_string(ident).await).unwrap();
+    assert_eq!(ident_json["email"], "alice@example.com");
+    assert_eq!(ident_json["groups"], serde_json::json!(["admins", "staff"]));
+
+    let logout = send(
+        &router,
+        "GET",
+        "/cdn-cgi/access/logout?returnTo=%2Flogin",
+        &[("cookie", alice_cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(logout.status(), StatusCode::SEE_OTHER);
+    let ident_after = send(
+        &router,
+        "GET",
+        "/cdn-cgi/access/get-identity",
+        &[("cookie", alice_cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(ident_after.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn mcp_cors_subpath_metadata_loopback_and_oidc_pairwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.clients.push(authmonkey::config::OAuthClient {
+        id: "mcp-loopback".into(),
+        name: "MCP Loopback Client".into(),
+        secret_env: None,
+        redirect_uris: vec!["http://127.0.0.1/callback".into()],
+        scopes: Some(vec![
+            "openid".into(),
+            "profile".into(),
+            "email".into(),
+            "mcp".into(),
+        ]),
+        allow_client_credentials: Some(false),
+        allow_introspect: Some(false),
+        subject_type: Some("pairwise".into()),
+        backchannel_logout_uri: None,
+    });
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    // 1. CORS preflight on MCP OAuth discovery & token endpoints.
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+        "/token",
+        "/register",
+    ] {
+        let resp = send(&router, "OPTIONS", path, &[], "").await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT, "OPTIONS {path}");
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let allow_hdrs = resp
+            .headers()
+            .get("access-control-allow-headers")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(allow_hdrs.contains("MCP-Protocol-Version"));
+    }
+
+    // 2. RFC 9728 sub-path protected resource metadata.
+    let prm = send(
+        &router,
+        "GET",
+        "/.well-known/oauth-protected-resource/mcp/v1",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(prm.status(), StatusCode::OK);
+    let prm_json: serde_json::Value = serde_json::from_str(&body_string(prm).await).unwrap();
+    assert_eq!(prm_json["resource"], "http://127.0.0.1:7272/mcp/v1");
+
+    // 3. RFC 8252 loopback dynamic port + PKCE + pairwise subject + at_hash + auth_time.
+    let token = crypto::random_token().unwrap();
+    let token_hash = crypto::token_hash(&token);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store
+        .create_session(alice.id, &token_hash, authmonkey::now(), 3600)
+        .unwrap();
+    let session_cookie = format!("am_session={}", crypto::hex(&token));
+    let verifier = "v".repeat(64);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+    let dynamic_redirect = "http://127.0.0.1:49152/callback";
+    let dynamic_redirect_enc = "http%3A%2F%2F127.0.0.1%3A49152%2Fcallback";
+    let auth_url = format!(
+        "/authorize?client_id=mcp-loopback&redirect_uri={dynamic_redirect_enc}&response_type=code&scope=openid%20mcp&code_challenge={challenge}&code_challenge_method=S256"
+    );
+    let get_auth = send(
+        &router,
+        "GET",
+        &auth_url,
+        &[("cookie", &session_cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(get_auth.status(), StatusCode::OK);
+    let html = body_string(get_auth).await;
+    let csrf = hidden_csrf(&html);
+
+    let post_auth = send(
+        &router,
+        "POST",
+        "/authorize",
+        &[
+            ("cookie", &session_cookie),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!(
+            "csrf={csrf}&client_id=mcp-loopback&redirect_uri={dynamic_redirect_enc}&scope=openid%20mcp&code_challenge={challenge}&code_challenge_method=S256&decision=allow"
+        ),
+    )
+    .await;
+    assert_eq!(post_auth.status(), StatusCode::SEE_OTHER);
+    let loc = post_auth
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(loc.starts_with(dynamic_redirect));
+    let code = loc
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+
+    let tok_resp = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &format!(
+            "grant_type=authorization_code&client_id=mcp-loopback&redirect_uri={dynamic_redirect_enc}&code={code}&code_verifier={verifier}"
+        ),
+    )
+    .await;
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok_json: serde_json::Value = serde_json::from_str(&body_string(tok_resp).await).unwrap();
+    let id_token = tok_json["id_token"].as_str().unwrap();
+    let payload_b64 = id_token.split('.').nth(1).unwrap();
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
+    assert!(claims["at_hash"].is_string());
+    assert!(claims["auth_time"].is_i64());
+    // Pairwise sub must NOT equal raw username "alice".
+    assert_ne!(claims["sub"].as_str().unwrap(), "alice");
+}
+
+#[tokio::test]
+async fn geo_ip_restrictions_turnstile_cf_cookie_apps_and_admin_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.security.country_allowlist = vec!["US".into(), "HK".into()];
+    cfg.security.country_denylist = vec!["KP".into()];
+    cfg.security.ip_denylist = vec!["198.51.100.0/24".into()];
+    cfg.policies = vec![authmonkey::config::Policy {
+        host: "app.example.com".into(),
+        action: "allow".into(),
+        include: vec![authmonkey::config::PolicyRule {
+            groups: vec!["admins".into()],
+            countries: vec!["HK".into()],
+            mtls_cn: vec!["alice-client".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    store.add_group("alice", "admins").unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    // 1. Blocked country gets 403 on normal paths, but /healthz bypasses.
+    let blocked_cc = send(
+        &router,
+        "GET",
+        "/login",
+        &[("cf-ipcountry", "KP"), ("cf-connecting-ip", "203.0.113.10")],
+        "",
+    )
+    .await;
+    assert_eq!(blocked_cc.status(), StatusCode::FORBIDDEN);
+
+    let not_allowed_cc = send(
+        &router,
+        "GET",
+        "/login",
+        &[("cf-ipcountry", "FR"), ("cf-connecting-ip", "203.0.113.10")],
+        "",
+    )
+    .await;
+    assert_eq!(not_allowed_cc.status(), StatusCode::FORBIDDEN);
+
+    let blocked_ip = send(
+        &router,
+        "GET",
+        "/login",
+        &[
+            ("cf-ipcountry", "US"),
+            ("cf-connecting-ip", "198.51.100.42"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(blocked_ip.status(), StatusCode::FORBIDDEN);
+
+    let healthz = send(
+        &router,
+        "GET",
+        "/healthz",
+        &[
+            ("cf-ipcountry", "KP"),
+            ("cf-connecting-ip", "198.51.100.42"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(healthz.status(), StatusCode::OK);
+
+    // 2. Allowed country + IP can log in, receives CF_Authorization cookie, and can use /apps & /admin.
+    let login_page = send(
+        &router,
+        "GET",
+        "/login",
+        &[("cf-ipcountry", "HK"), ("cf-connecting-ip", "203.0.113.10")],
+        "",
+    )
+    .await;
+    assert_eq!(login_page.status(), StatusCode::OK);
+    let login_csrf_cookie = cookie_pair(set_cookie(&login_page, "am_csrf").unwrap());
+    let html = body_string(login_page).await;
+    let csrf = hidden_csrf(&html);
+
+    let login_post = send(
+        &router,
+        "POST",
+        "/login",
+        &[
+            ("cf-ipcountry", "HK"),
+            ("cf-connecting-ip", "203.0.113.10"),
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &login_csrf_cookie),
+        ],
+        &format!("username=alice&password=correct+horse+battery&rd=/&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(login_post.status(), StatusCode::SEE_OTHER);
+    let session_cookie = cookie_pair(set_cookie(&login_post, "am_session").unwrap());
+    let cf_auth_cookie = cookie_pair(
+        set_cookie(&login_post, "CF_Authorization")
+            .expect("CF_Authorization cookie should be set on login"),
+    );
+
+    // 3. /api/verify accepts CF_Authorization cookie alone (without am_session).
+    let verify_cf = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("cf-ipcountry", "HK"),
+            ("cf-connecting-ip", "203.0.113.10"),
+            ("x-forwarded-host", "app.example.com"),
+            ("cookie", &cf_auth_cookie),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(verify_cf.status(), StatusCode::OK);
+
+    // 4. App Launcher (/apps) lists app.example.com for alice.
+    let apps = send(
+        &router,
+        "GET",
+        "/apps",
+        &[
+            ("cf-ipcountry", "HK"),
+            ("cf-connecting-ip", "203.0.113.10"),
+            ("cookie", &session_cookie),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(apps.status(), StatusCode::OK);
+    let apps_html = body_string(apps).await;
+    assert!(apps_html.contains("app.example.com"));
+
+    // 5. Admin console renders Service Tokens & Policies sections and creates/revokes a service token.
+    let admin = send(
+        &router,
+        "GET",
+        "/admin",
+        &[
+            ("cf-ipcountry", "HK"),
+            ("cf-connecting-ip", "203.0.113.10"),
+            ("cookie", &session_cookie),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(admin.status(), StatusCode::OK);
+    let admin_html = body_string(admin).await;
+    assert!(admin_html.contains("Service tokens"));
+    assert!(admin_html.contains("app.example.com"));
+    let admin_csrf = hidden_csrf(&admin_html);
+
+    let create_st = send(
+        &router,
+        "POST",
+        "/admin/service-tokens/create",
+        &[
+            ("cf-ipcountry", "HK"),
+            ("cf-connecting-ip", "203.0.113.10"),
+            ("cookie", &session_cookie),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("csrf={admin_csrf}&name=ci-bot&ttl_days=30"),
+    )
+    .await;
+    assert_eq!(create_st.status(), StatusCode::OK);
+    let st_html = body_string(create_st).await;
+    assert!(st_html.contains("CF-Access-Client-Id: amst_"));
+    assert!(st_html.contains("CF-Access-Client-Secret:"));
+
+    let tokens = store.list_service_tokens().unwrap();
+    assert_eq!(tokens.len(), 1);
+    let del_st = send(
+        &router,
+        "POST",
+        "/admin/service-tokens/delete",
+        &[
+            ("cf-ipcountry", "HK"),
+            ("cf-connecting-ip", "203.0.113.10"),
+            ("cookie", &session_cookie),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &format!("csrf={admin_csrf}&id={}", tokens[0].id),
+    )
+    .await;
+    assert_eq!(del_st.status(), StatusCode::SEE_OTHER);
+    assert!(store.list_service_tokens().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn turnstile_widget_and_validation_and_config_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.security.turnstile = Some(authmonkey::config::TurnstileConfig {
+        enabled: Some(true),
+        site_key: "1x00000000000000000000AA".into(),
+        secret_key_env: Some("AUTHMONKEY_TEST_TURNSTILE_SECRET".into()),
+        verify_url: None,
+    });
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let router = web::router(web::build_app(cfg.clone(), Arc::clone(&store)).unwrap());
+
+    // Login page renders Turnstile widget.
+    let get_login = send(&router, "GET", "/login", &[], "").await;
+    assert_eq!(get_login.status(), StatusCode::OK);
+    let csrf_cookie = cookie_pair(set_cookie(&get_login, "am_csrf").unwrap());
+    let html = body_string(get_login).await;
+    assert!(html.contains("cf-turnstile"));
+    assert!(html.contains("1x00000000000000000000AA"));
+    let csrf = hidden_csrf(&html);
+
+    // Submitting login without cf-turnstile-response returns 400.
+    let post_login = send(
+        &router,
+        "POST",
+        "/login",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &csrf_cookie),
+        ],
+        &format!("username=alice&password=secret&rd=/&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(post_login.status(), StatusCode::BAD_REQUEST);
+    let err_html = body_string(post_login).await;
+    assert!(err_html.contains("human verification"));
+
+    // Config validation: accept mysql:// and d1://, reject invalid country code.
+    let mut c_mysql = test_config(dir.path());
+    c_mysql.database_url = Some("mysql://u:p@localhost:3306/db".into());
+    assert!(c_mysql.validate().is_ok());
+
+    let mut c_d1 = test_config(dir.path());
+    c_d1.database_url = Some("d1://acct123/db456".into());
+    assert!(c_d1.validate().is_ok());
+
+    let mut c_bad_cc = test_config(dir.path());
+    c_bad_cc.security.country_allowlist = vec!["INVALID".into()];
+    assert!(c_bad_cc.validate().is_err());
+
+    // Disabled cache is a clean no-op.
+    let cache = authmonkey::cache::Cache::disabled();
+    assert!(!cache.is_enabled());
+    assert_eq!(cache.backend_name(), "none");
+    assert!(cache.ping().is_ok());
+    assert!(cache.get("k").unwrap().is_none());
 }

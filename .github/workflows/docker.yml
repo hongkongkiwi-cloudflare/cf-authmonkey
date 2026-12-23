@@ -19,6 +19,6 @@ jobs:
   image:
     uses: hongkongkiwi-selfhosted/ci-workflows/.github/workflows/docker-image.yml@main
     with:
-      image: hongkongkiwi-selfhosted/opnsense-os-authmonkey
+      image: hongkongkiwi-selfhosted/authmonkey
       platforms: linux/amd64,linux/arm64
       push: ${{ github.event_name != 'pull_request' }}

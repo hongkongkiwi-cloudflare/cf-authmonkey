@@ -1018,6 +1018,97 @@ pub async fn delete_api_token(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct ServiceTokenCreateRequest {
+    pub name: String,
+    pub expires_in_days: Option<i64>,
+}
+
+pub async fn list_service_tokens(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Err(resp) = require_api(&app, &headers, false) {
+        return Ok(resp);
+    }
+    let tokens = app.store.list_service_tokens()?;
+    Ok(ok_json(StatusCode::OK, json!({ "service_tokens": tokens })))
+}
+
+pub async fn create_service_token(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<ServiceTokenCreateRequest>,
+) -> Result<Response, AppError> {
+    let token = match require_api(&app, &headers, true) {
+        Ok(t) => t,
+        Err(resp) => return Ok(resp),
+    };
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 80 {
+        return Ok(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "name must be 1-80 characters",
+        ));
+    }
+    let expires_at = body
+        .expires_in_days
+        .filter(|d| *d > 0)
+        .map(|d| crate::now() + d * 86400)
+        .unwrap_or(0);
+    let client_id = format!(
+        "{}.access",
+        crate::crypto::hex(&crate::crypto::random_token()?[..16])
+    );
+    let client_secret = crate::crypto::hex(&crate::crypto::random_token()?);
+    let secret_hash = crate::crypto::hex(&crate::crypto::token_hash(client_secret.as_bytes()));
+    let id = app.store.create_service_token(
+        name,
+        &client_id,
+        &secret_hash,
+        &token.created_by,
+        expires_at,
+        crate::now(),
+    )?;
+    app.store
+        .audit("service_token_created", &token.created_by, "", &client_id)?;
+    Ok(ok_json(
+        StatusCode::CREATED,
+        json!({
+            "id": id,
+            "name": name,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "expires_at": expires_at,
+        }),
+    ))
+}
+
+pub async fn delete_service_token(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Response, AppError> {
+    let token = match require_api(&app, &headers, true) {
+        Ok(t) => t,
+        Err(resp) => return Ok(resp),
+    };
+    let existed = app.store.delete_service_token(id)?;
+    if existed {
+        app.store.audit(
+            "service_token_deleted",
+            &token.created_by,
+            "",
+            &id.to_string(),
+        )?;
+    }
+    Ok(ok_json(
+        StatusCode::OK,
+        json!({"deleted": id, "existed": existed}),
+    ))
+}
+
 pub async fn openapi() -> Response {
     let spec = json!({
         "openapi": "3.0.3",
@@ -1052,7 +1143,9 @@ pub async fn openapi() -> Response {
             "/keys": {"get": {"summary": "List JWT signing keys"}},
             "/keys/rotate": {"post": {"summary": "Rotate JWT signing key"}},
             "/api-tokens": {"get": {"summary": "List admin API tokens"}, "post": {"summary": "Create admin API token"}},
-            "/api-tokens/{id}": {"delete": {"summary": "Revoke admin API token"}}
+            "/api-tokens/{id}": {"delete": {"summary": "Revoke admin API token"}},
+            "/service-tokens": {"get": {"summary": "List Cloudflare Access-style service tokens"}, "post": {"summary": "Create service token"}},
+            "/service-tokens/{id}": {"delete": {"summary": "Revoke service token"}}
         }
     });
     ok_json(StatusCode::OK, spec)

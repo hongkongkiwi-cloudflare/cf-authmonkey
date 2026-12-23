@@ -1,0 +1,82 @@
+# AuthMonkey configuration example
+# Copy to authmonkey.toml and pass via `authmonkey -c authmonkey.toml serve`
+# Any field can also be overridden with `AUTHMONKEY_*` environment variables.
+
+listen = "0.0.0.0:7272"
+public_url = "https://auth.example.com"
+cookie_domain = "example.com"
+
+# --- Database backend (choose ONE) ---
+# 1. Embedded SQLite (default):
+database = "/var/lib/authmonkey/authmonkey.db"
+# 2. PostgreSQL:
+# database_url = "postgres://authmonkey:secret@localhost:5432/authmonkey"
+# 3. MySQL / MariaDB:
+# database_url = "mysql://authmonkey:secret@localhost:3306/authmonkey"
+# 4. Cloudflare D1 (REST API, requires CLOUDFLARE_API_TOKEN env var):
+# database_url = "d1://<cf_account_id>/<d1_database_id>"
+# Or via structured table:
+# [d1]
+# account_id = "<cf_account_id>"
+# database_id = "<d1_database_id>"
+# api_token_env = "CLOUDFLARE_API_TOKEN"
+
+# --- Distributed Cache (optional: Redis OR Cloudflare KV) ---
+# [cache]
+# redis_url = "redis://127.0.0.1:6379/0"
+# # OR Cloudflare KV:
+# # kv_account_id = "<cf_account_id>"
+# # kv_namespace_id = "<kv_namespace_id>"
+# # kv_api_token_env = "CLOUDFLARE_API_TOKEN"
+# key_prefix = "authmonkey:"
+
+# --- Perimeter Security: Country/IP allow/deny, Turnstile, mTLS ---
+[security]
+# ISO 3166-1 alpha-2 country codes (evaluated from CF-IPCountry / X-Country-Code / X-Geo-Country)
+# country_allowlist = ["US", "GB", "AU", "HK", "SG"]
+# country_denylist = ["KP", "IR"]
+# IP / CIDR allow/deny lists (IPv4 & IPv6)
+# ip_allowlist = ["10.0.0.0/8", "203.0.113.0/24"]
+# ip_denylist = ["198.51.100.42"]
+# bypass_paths = ["/healthz", "/livez", "/readyz"]
+trust_cf_headers = true
+mtls_cn_header = "X-SSL-Client-CN"
+
+# Optional Cloudflare Turnstile CAPTCHA on login
+# [security.turnstile]
+# enabled = true
+# site_key = "0x4AAAAAAA..."
+# secret_env = "AUTHMONKEY_TURNSTILE_SECRET"
+
+# --- OAuth 2.1 / OIDC / MCP Clients ---
+[[clients]]
+id = "mcp-server"
+name = "My MCP Server"
+secret_env = "MCP_CLIENT_SECRET"
+redirect_uris = ["http://127.0.0.1/callback", "https://mcp.example.com/callback"]
+scopes = ["openid", "profile", "email", "groups", "mcp", "offline_access"]
+allow_introspect = true
+allow_client_credentials = false
+subject_type = "public" # or "pairwise"
+# backchannel_logout_uri = "https://mcp.example.com/oauth/backchannel-logout"
+
+# --- Cloudflare Access-style Forward-Auth Policies ---
+[[policies]]
+host = "admin.example.com"
+paths = ["/"]
+action = "allow"
+require_mfa = true
+session_duration_secs = 28800
+[[policies.include]]
+groups = ["admins"]
+countries = ["US", "GB", "HK"]
+[[policies.exclude]]
+emails = ["suspended@example.com"]
+
+[[policies]]
+host = "*.internal.example.com"
+action = "allow"
+cors_preflight_bypass = true
+[[policies.include]]
+groups = ["staff"]
+any_service_token = true

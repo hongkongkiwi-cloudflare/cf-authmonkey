@@ -48,6 +48,7 @@ pub struct LoginTpl<'a> {
     pub passkey_enabled: bool,
     pub otp_enabled: bool,
     pub reset_enabled: bool,
+    pub turnstile_site_key: &'a str,
 }
 
 #[derive(Template)]
@@ -73,6 +74,20 @@ pub struct SignedOutTpl;
 #[template(path = "home.html")]
 pub struct HomeTpl<'a> {
     pub username: &'a str,
+}
+
+/// One application entry on the `/apps` Application Launcher page.
+pub struct LauncherApp {
+    pub host: String,
+    pub url: String,
+    pub require_mfa: bool,
+}
+
+#[derive(Template)]
+#[template(path = "apps.html")]
+pub struct AppsTpl<'a> {
+    pub username: &'a str,
+    pub apps: &'a [LauncherApp],
 }
 
 /// "Authorize <app> on your account?" — the MCP/consent screen.
@@ -290,7 +305,26 @@ pub struct AdminClientView<'a> {
     pub allow_client_credentials: bool,
 }
 
-/// /admin — operator pages (users+groups, audit, clients).
+/// Admin console row: one Service Token (Cloudflare Access style).
+pub struct AdminServiceTokenView {
+    pub id: i64,
+    pub name: String,
+    pub client_id: String,
+    pub created_by: String,
+    pub expires: String,
+    pub last_seen: String,
+}
+
+/// Admin console row: one configured Access Policy.
+pub struct AdminPolicyView {
+    pub host: String,
+    pub paths: String,
+    pub action: String,
+    pub summary: String,
+    pub require_mfa: bool,
+}
+
+/// /admin — operator pages (users+groups, audit, clients, service tokens, policies).
 #[derive(Template)]
 #[template(path = "admin.html")]
 pub struct AdminTpl<'a> {
@@ -298,6 +332,12 @@ pub struct AdminTpl<'a> {
     pub users: &'a [AdminUserView<'a>],
     pub audit: &'a [AdminAuditView<'a>],
     pub clients: &'a [AdminClientView<'a>],
+    pub service_tokens: &'a [AdminServiceTokenView],
+    pub policies: &'a [AdminPolicyView],
+    pub db_backend: &'a str,
+    pub cache_backend: &'a str,
+    pub turnstile_enabled: bool,
+    pub geo_summary: &'a str,
     pub csrf: &'a str,
     pub q: &'a str,
     pub status_filter: &'a str,

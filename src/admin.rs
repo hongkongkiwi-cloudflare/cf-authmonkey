@@ -190,12 +190,103 @@ pub async fn admin_page(
         })
         .collect();
     let active_sessions = app.store.count_active_sessions(crate::now())?;
+    let now = crate::now();
+    let st_rows = app.store.list_service_tokens()?;
+    let service_token_views: Vec<crate::templates::AdminServiceTokenView> = st_rows
+        .into_iter()
+        .map(|st| crate::templates::AdminServiceTokenView {
+            id: st.id,
+            name: st.name,
+            client_id: st.client_id,
+            created_by: st.created_by,
+            expires: if st.expires_at == 0 {
+                "never".to_string()
+            } else if st.expires_at <= now {
+                "expired".to_string()
+            } else {
+                format!("in {}d", (st.expires_at - now) / 86400)
+            },
+            last_seen: if st.last_seen_at == 0 {
+                "never".to_string()
+            } else {
+                crate::selfservice::fmt_age(now, st.last_seen_at)
+            },
+        })
+        .collect();
+    let policy_views: Vec<crate::templates::AdminPolicyView> = app
+        .cfg
+        .policies
+        .iter()
+        .map(|p| {
+            let mut parts = Vec::new();
+            if !p.groups.is_empty() {
+                parts.push(format!("groups=[{}]", p.groups.join(", ")));
+            }
+            if !p.include.is_empty() {
+                parts.push(format!("include={}", p.include.len()));
+            }
+            if !p.require.is_empty() {
+                parts.push(format!("require={}", p.require.len()));
+            }
+            if !p.exclude.is_empty() {
+                parts.push(format!("exclude={}", p.exclude.len()));
+            }
+            crate::templates::AdminPolicyView {
+                host: p.host.clone(),
+                paths: if p.paths.is_empty() {
+                    "*".to_string()
+                } else {
+                    p.paths.join(", ")
+                },
+                action: p.action.clone(),
+                summary: if parts.is_empty() {
+                    "any authenticated user".to_string()
+                } else {
+                    parts.join(" · ")
+                },
+                require_mfa: p.require_mfa.unwrap_or_else(|| app.cfg.mfa_required()),
+            }
+        })
+        .collect();
+    let mut geo_parts = Vec::new();
+    if !app.cfg.security.country_allowlist.is_empty() {
+        geo_parts.push(format!(
+            "allow countries: {}",
+            app.cfg.security.country_allowlist.join(",")
+        ));
+    }
+    if !app.cfg.security.country_denylist.is_empty() {
+        geo_parts.push(format!(
+            "deny countries: {}",
+            app.cfg.security.country_denylist.join(",")
+        ));
+    }
+    if !app.cfg.security.ip_allowlist.is_empty() {
+        geo_parts.push(format!(
+            "allow IPs: {}",
+            app.cfg.security.ip_allowlist.len()
+        ));
+    }
+    if !app.cfg.security.ip_denylist.is_empty() {
+        geo_parts.push(format!("deny IPs: {}", app.cfg.security.ip_denylist.len()));
+    }
+    let geo_summary = if geo_parts.is_empty() {
+        "none (all countries & IPs allowed)".to_string()
+    } else {
+        geo_parts.join(" · ")
+    };
     page(
         AdminTpl {
             username: &user.username,
             users: &user_views,
             audit: &audit_views,
             clients: &client_views,
+            service_tokens: &service_token_views,
+            policies: &policy_views,
+            db_backend: app.store.backend_name(),
+            cache_backend: app.cache.backend_name(),
+            turnstile_enabled: app.cfg.security.turnstile_enabled(),
+            geo_summary: &geo_summary,
             csrf: &csrf,
             q: &q,
             status_filter: &status_filter,
@@ -1261,4 +1352,89 @@ pub async fn admin_invite_post(
             Ok(admin_redirect(f.next.as_deref(), "/admin"))
         }
     }
+}
+
+#[derive(Deserialize)]
+pub struct ServiceTokenCreateForm {
+    csrf: String,
+    name: String,
+    ttl_days: Option<i64>,
+}
+
+/// POST /admin/service-tokens/create — issue a new Cloudflare Access-style service token.
+pub async fn admin_service_token_create(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<ServiceTokenCreateForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, Some(&f.csrf)).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let name = f.name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "Service token name must be 1–128 characters.".into(),
+        ));
+    }
+    let client_id = format!(
+        "amst_{}",
+        crate::crypto::hex(&crate::crypto::random_token()?[..12])
+    );
+    let client_secret = crate::crypto::hex(&crate::crypto::random_token()?);
+    let secret_hash = crate::crypto::hex(&crate::crypto::token_hash(client_secret.as_bytes()));
+    let now = crate::now();
+    let expires_at = match f.ttl_days.unwrap_or(0) {
+        d if d > 0 => now.saturating_add(d.saturating_mul(86400)),
+        _ => 0,
+    };
+    app.store.create_service_token(
+        name,
+        &client_id,
+        &secret_hash,
+        &admin.username,
+        expires_at,
+        now,
+    )?;
+    let _ = app.store.audit(
+        "admin_service_token_created",
+        &admin.username,
+        "",
+        &format!("name={name} client_id={client_id}"),
+    );
+    Ok(message_page(
+        StatusCode::OK,
+        "Service token created",
+        format!(
+            "Store these credentials now — the secret will not be shown again.\n\nCF-Access-Client-Id: {client_id}\nCF-Access-Client-Secret: {client_secret}"
+        ),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct ServiceTokenDeleteForm {
+    csrf: String,
+    id: i64,
+}
+
+/// POST /admin/service-tokens/delete — revoke a service token.
+pub async fn admin_service_token_delete(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<ServiceTokenDeleteForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, Some(&f.csrf)).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    app.store.delete_service_token(f.id)?;
+    let _ = app.store.audit(
+        "admin_service_token_deleted",
+        &admin.username,
+        "",
+        &format!("id={}", f.id),
+    );
+    Ok(Redirect::to("/admin#service-tokens").into_response())
 }

@@ -6,6 +6,11 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+/// Constant-time string comparison.
+pub fn ct_eq_str(a: &str, b: &str) -> bool {
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
 /// OWASP-recommended Argon2id parameters: 19 MiB of memory, 2 iterations, 1 lane.
 const ARGON_M_KIB: u32 = 19_456;
 const ARGON_T_COST: u32 = 2;
@@ -193,8 +198,14 @@ pub fn jwt_jwk_x(seed_hex: &str) -> Option<String> {
 
 /// Sign `claims` as a compact EdDSA JWT with the given hex seed.
 pub fn jwt_sign(seed_hex: &str, claims: &serde_json::Value) -> Option<String> {
+    jwt_sign_with_typ(seed_hex, "JWT", claims)
+}
+
+/// Sign `claims` as a compact EdDSA JWT with an explicit `typ` header
+/// (e.g. `"at+jwt"` for RFC 9068 access tokens, `"JWT"` for ID tokens and Access assertions).
+pub fn jwt_sign_with_typ(seed_hex: &str, typ: &str, claims: &serde_json::Value) -> Option<String> {
     let sk = signing_key(seed_hex)?;
-    let header = serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": jwt_kid(seed_hex)?});
+    let header = serde_json::json!({"alg": "EdDSA", "typ": typ, "kid": jwt_kid(seed_hex)?});
     let input = format!(
         "{}.{}",
         b64url(serde_json::to_vec(&header).ok()?.as_slice()),

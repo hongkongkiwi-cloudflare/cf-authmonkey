@@ -5,6 +5,8 @@
   <a href="/admin" class="active">Overview</a>
   <a href="/admin#users">Users</a>
   <a href="/admin#clients">OAuth clients</a>
+  <a href="/admin#service-tokens">Service tokens</a>
+  <a href="/admin#policies">Policies &amp; security</a>
   <a href="/admin#audit">Audit log</a>
   <a href="/account">My account</a>
 </nav>
@@ -153,6 +155,66 @@
   </table>
   </div>
   <p class="muted small">Revoking deletes the client row and all its tokens. Config-pinned clients are re-added on restart; DCR-registered clients (origin <code>dcr</code>) stay removed.</p>
+</section>
+
+<section class="card" id="service-tokens">
+  <div class="section-head"><h2>Service tokens</h2><span class="muted small">M2M <code>CF-Access-Client-Id</code> / <code>CF-Access-Client-Secret</code></span></div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Name</th><th>Client ID</th><th>Created by</th><th>Expires</th><th>Last seen</th><th></th></tr></thead>
+    <tbody>
+    {% for st in service_tokens %}
+    <tr>
+      <td>{{ st.name }}</td>
+      <td><code>{{ st.client_id }}</code></td>
+      <td>{{ st.created_by }}</td>
+      <td>{{ st.expires }}</td>
+      <td>{{ st.last_seen }}</td>
+      <td>
+        <form method="post" action="/admin/service-tokens/delete" class="inline" data-confirm="Revoke service token {{ st.name }}?">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="id" value="{{ st.id }}">
+          <button type="submit" class="small danger">Revoke</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+    {% if service_tokens.is_empty() %}
+    <tr><td colspan="6" class="empty">No service tokens issued.</td></tr>
+    {% endif %}
+    </tbody>
+  </table>
+  </div>
+  <form method="post" action="/admin/service-tokens/create" class="toolbar" style="margin-top:0.75rem">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="text" name="name" placeholder="Token name (e.g. ci-deploy)" maxlength="128" required>
+    <input type="number" name="ttl_days" placeholder="TTL days (0 = never)" min="0" max="3650" value="365">
+    <button type="submit" class="small">Create service token</button>
+  </form>
+</section>
+
+<section class="card" id="policies">
+  <div class="section-head"><h2>Access policies &amp; perimeter security</h2><span class="muted small">DB: <code>{{ db_backend }}</code> · Cache: <code>{{ cache_backend }}</code> · Turnstile: {% if turnstile_enabled %}<code>on</code>{% else %}<code>off</code>{% endif %}</span></div>
+  <p class="muted small">Geo/IP rules: {{ geo_summary }}</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Host</th><th>Paths</th><th>Action</th><th>Rules</th><th>MFA</th></tr></thead>
+    <tbody>
+    {% for p in policies %}
+    <tr>
+      <td><code>{{ p.host }}</code></td>
+      <td class="small">{{ p.paths }}</td>
+      <td><span class="badge badge-info">{{ p.action }}</span></td>
+      <td class="small">{{ p.summary }}</td>
+      <td>{% if p.require_mfa %}<span class="badge badge-ok">required</span>{% else %}<span class="badge badge-muted">optional</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    {% if policies.is_empty() %}
+    <tr><td colspan="5" class="empty">No host policies configured (any authenticated user may access protected hosts).</td></tr>
+    {% endif %}
+    </tbody>
+  </table>
+  </div>
 </section>
 
 <section class="card" id="audit">

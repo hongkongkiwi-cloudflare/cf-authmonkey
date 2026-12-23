@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::path::Path;
+use std::time::Duration;
 
+use mysql::prelude::Queryable;
 use postgres::NoTls;
 use postgres::types::{IsNull, ToSql, Type};
 
@@ -133,6 +135,22 @@ impl FromDbValue for Vec<u8> {
     fn from_db_value(v: &DbValue) -> Result<Self, StoreError> {
         match v {
             DbValue::Blob(b) => Ok(b.clone()),
+            DbValue::Text(s) => {
+                // D1 REST API encodes BLOB parameters as hex strings.
+                if s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let mut out = Vec::with_capacity(s.len() / 2);
+                    for i in (0..s.len()).step_by(2) {
+                        if let Ok(byte) = u8::from_str_radix(&s[i..i + 2], 16) {
+                            out.push(byte);
+                        } else {
+                            return Ok(s.as_bytes().to_vec());
+                        }
+                    }
+                    Ok(out)
+                } else {
+                    Ok(s.as_bytes().to_vec())
+                }
+            }
             _ => Err(StoreError::Db(format!("expected blob, got {v:?}"))),
         }
     }
@@ -206,13 +224,174 @@ impl ToSql for DbValue {
     }
 }
 
+struct D1Client {
+    account_id: String,
+    database_id: String,
+    api_token: String,
+    api_base: String,
+    agent: ureq::Agent,
+}
+
+impl D1Client {
+    /// Execute a SQL statement via Cloudflare D1's `/raw` REST endpoint so rows are
+    /// returned as positional arrays matching the exact SELECT column order.
+    fn query_raw(&self, sql: &str, params: &[DbValue]) -> Result<serde_json::Value, StoreError> {
+        let url = format!(
+            "{}/accounts/{}/d1/database/{}/raw",
+            self.api_base, self.account_id, self.database_id
+        );
+        let json_params: Vec<serde_json::Value> = params
+            .iter()
+            .map(|v| match v {
+                DbValue::Null => serde_json::Value::Null,
+                DbValue::Int(i) => serde_json::json!(i),
+                DbValue::Text(s) => serde_json::json!(s),
+                DbValue::Blob(b) => serde_json::json!(crate::crypto::hex(b)),
+            })
+            .collect();
+        let body = if json_params.is_empty() {
+            serde_json::json!({ "sql": sql })
+        } else {
+            serde_json::json!({ "sql": sql, "params": json_params })
+        };
+        let resp = self
+            .agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {}", self.api_token))
+            .set("Content-Type", "application/json")
+            .send_json(body)
+            .map_err(|e| StoreError::Db(format!("D1 query failed: {e}")))?;
+        let val: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| StoreError::Db(format!("D1 response decode failed: {e}")))?;
+        if val.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            let errs = val
+                .get("errors")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unknown D1 error".to_string());
+            return Err(StoreError::Db(format!("D1 API error: {errs}")));
+        }
+        Ok(val)
+    }
+}
+
 enum BackendKind {
     Sqlite(rusqlite::Connection),
     Postgres(Box<RefCell<postgres::Client>>),
+    Mysql(mysql::Pool),
+    D1(D1Client),
 }
 
 pub struct Connection {
     kind: BackendKind,
+}
+
+/// Translate SQLite `?N` placeholders and SQLite/PG idioms into MySQL `?` syntax
+/// and expand the positional parameter list to match every occurrence of `?N`.
+fn translate_mysql_sql(sql: &str, params: &[DbValue]) -> (String, Vec<mysql::Value>) {
+    let mut s = sql.to_string();
+
+    if let Some(pos) = s.find("ON CONFLICT") {
+        let tail = &s[pos..];
+        if let Some(dn_pos) = tail.find("DO NOTHING") {
+            let before = s[..pos].trim_end();
+            let after_nothing = &tail[dn_pos + "DO NOTHING".len()..];
+            s = if let Some(rest) = before.strip_prefix("INSERT INTO") {
+                format!("INSERT IGNORE INTO{rest}{after_nothing}")
+            } else {
+                format!("{before}{after_nothing}")
+            };
+        } else if let Some(upd_pos) = tail.find("DO UPDATE SET") {
+            let before = s[..pos].trim_end();
+            let set_clause = tail[upd_pos + "DO UPDATE SET".len()..].trim();
+            let mut rewritten_set = String::with_capacity(set_clause.len() + 16);
+            let mut rest = set_clause;
+            while let Some(idx) = rest.find("excluded.") {
+                rewritten_set.push_str(&rest[..idx]);
+                let after = &rest[idx + "excluded.".len()..];
+                let end = after
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(after.len());
+                rewritten_set.push_str("VALUES(");
+                rewritten_set.push_str(&after[..end]);
+                rewritten_set.push(')');
+                rest = &after[end..];
+            }
+            rewritten_set.push_str(rest);
+            s = format!("{before} ON DUPLICATE KEY UPDATE {rewritten_set}");
+        }
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut expanded = Vec::with_capacity(params.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '?' {
+            let mut num = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    num.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push('?');
+            if let Ok(idx) = num.parse::<usize>()
+                && idx >= 1
+                && idx <= params.len()
+            {
+                expanded.push(db_value_to_mysql(&params[idx - 1]));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    (out, expanded)
+}
+
+fn db_value_to_mysql(v: &DbValue) -> mysql::Value {
+    match v {
+        DbValue::Null => mysql::Value::NULL,
+        DbValue::Int(i) => mysql::Value::Int(*i),
+        DbValue::Text(s) => mysql::Value::Bytes(s.as_bytes().to_vec()),
+        DbValue::Blob(b) => mysql::Value::Bytes(b.clone()),
+    }
+}
+
+fn mysql_value_to_db(v: mysql::Value) -> DbValue {
+    match v {
+        mysql::Value::NULL => DbValue::Null,
+        mysql::Value::Int(i) => DbValue::Int(i),
+        mysql::Value::UInt(u) => DbValue::Int(u as i64),
+        mysql::Value::Float(f) => DbValue::Int(f as i64),
+        mysql::Value::Double(f) => DbValue::Int(f as i64),
+        mysql::Value::Bytes(b) => match String::from_utf8(b) {
+            Ok(s) => DbValue::Text(s),
+            Err(e) => DbValue::Blob(e.into_bytes()),
+        },
+        other => DbValue::Text(format!("{other:?}")),
+    }
+}
+
+fn d1_value_to_db(v: &serde_json::Value) -> DbValue {
+    match v {
+        serde_json::Value::Null => DbValue::Null,
+        serde_json::Value::Bool(b) => DbValue::Int(i64::from(*b)),
+        serde_json::Value::Number(n) => DbValue::Int(n.as_i64().unwrap_or(0)),
+        serde_json::Value::String(s) => DbValue::Text(s.clone()),
+        serde_json::Value::Array(arr) => {
+            let bytes: Option<Vec<u8>> = arr
+                .iter()
+                .map(|x| x.as_u64().and_then(|u| u8::try_from(u).ok()))
+                .collect();
+            match bytes {
+                Some(b) => DbValue::Blob(b),
+                None => DbValue::Text(v.to_string()),
+            }
+        }
+        serde_json::Value::Object(_) => DbValue::Text(v.to_string()),
+    }
 }
 
 fn translate_postgres_placeholders(sql: &str) -> String {
@@ -254,8 +433,51 @@ impl Connection {
         })
     }
 
+    pub fn open_mysql(url: &str) -> Result<Self, StoreError> {
+        let opts = mysql::Opts::from_url(url)
+            .map_err(|e| StoreError::Db(format!("mysql url invalid: {e}")))?;
+        let pool =
+            mysql::Pool::new(opts).map_err(|e| StoreError::Db(format!("mysql connect: {e}")))?;
+        let _ = pool
+            .get_conn()
+            .map_err(|e| StoreError::Db(format!("mysql get_conn: {e}")))?;
+        Ok(Self {
+            kind: BackendKind::Mysql(pool),
+        })
+    }
+
+    pub fn open_d1(
+        account_id: &str,
+        database_id: &str,
+        api_token: &str,
+        api_base: &str,
+    ) -> Result<Self, StoreError> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build();
+        Ok(Self {
+            kind: BackendKind::D1(D1Client {
+                account_id: account_id.to_string(),
+                database_id: database_id.to_string(),
+                api_token: api_token.to_string(),
+                api_base: api_base.trim_end_matches('/').to_string(),
+                agent,
+            }),
+        })
+    }
+
     pub fn is_postgres(&self) -> bool {
         matches!(self.kind, BackendKind::Postgres(_))
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self.kind {
+            BackendKind::Sqlite(_) => "sqlite",
+            BackendKind::Postgres(_) => "postgres",
+            BackendKind::Mysql(_) => "mysql",
+            BackendKind::D1(_) => "d1",
+        }
     }
 
     fn sqlite_values(params: &[DbValue]) -> Vec<rusqlite::types::Value> {
@@ -295,6 +517,32 @@ impl Connection {
                     .map(|n| n as usize)
                     .map_err(|e| StoreError::Db(e.to_string()))
             }
+            BackendKind::Mysql(pool) => {
+                let (sql, mparams) = translate_mysql_sql(sql, &params);
+                let mut conn = pool.get_conn().map_err(|e| StoreError::Db(e.to_string()))?;
+                conn.exec_drop(&sql, mparams)
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                Ok(conn.affected_rows() as usize)
+            }
+            BackendKind::D1(d1) => {
+                let trimmed = sql.trim();
+                if trimmed.eq_ignore_ascii_case("BEGIN")
+                    || trimmed.eq_ignore_ascii_case("COMMIT")
+                    || trimmed.eq_ignore_ascii_case("ROLLBACK")
+                {
+                    return Ok(0);
+                }
+                let resp = d1.query_raw(sql, &params)?;
+                let changes = resp
+                    .get("result")
+                    .and_then(|r| r.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|first| first.get("meta"))
+                    .and_then(|m| m.get("changes"))
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(0);
+                Ok(changes as usize)
+            }
         }
     }
 
@@ -307,6 +555,28 @@ impl Connection {
                 .borrow_mut()
                 .batch_execute(sql)
                 .map_err(|e| StoreError::Db(e.to_string())),
+            BackendKind::Mysql(pool) => {
+                let mut conn = pool.get_conn().map_err(|e| StoreError::Db(e.to_string()))?;
+                for stmt in sql.split(';') {
+                    let s = stmt.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    conn.query_drop(s)
+                        .map_err(|e| StoreError::Db(format!("mysql batch `{s}`: {e}")))?;
+                }
+                Ok(())
+            }
+            BackendKind::D1(d1) => {
+                for stmt in sql.split(';') {
+                    let s = stmt.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    d1.query_raw(s, &[])?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -395,6 +665,51 @@ impl Connection {
                 }
                 Ok(out)
             }
+            BackendKind::Mysql(pool) => {
+                let (mut msql, mparams) = translate_mysql_sql(sql, &params);
+                let mut conn = pool.get_conn().map_err(|e| StoreError::Db(e.to_string()))?;
+                if let Some(ret_pos) = msql.find("RETURNING id") {
+                    let trimmed_after = msql[ret_pos + "RETURNING id".len()..].trim();
+                    if trimmed_after.is_empty() && msql.trim_start().starts_with("INSERT") {
+                        msql.truncate(ret_pos);
+                        conn.exec_drop(&msql, mparams)
+                            .map_err(|e| StoreError::Db(e.to_string()))?;
+                        let id = conn.last_insert_id() as i64;
+                        return Ok(vec![Row {
+                            vals: vec![DbValue::Int(id)],
+                        }]);
+                    }
+                }
+                let rows: Vec<mysql::Row> = conn
+                    .exec(&msql, mparams)
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let vals = r.unwrap().into_iter().map(mysql_value_to_db).collect();
+                    out.push(Row { vals });
+                }
+                Ok(out)
+            }
+            BackendKind::D1(d1) => {
+                let resp = d1.query_raw(sql, &params)?;
+                let rows = resp
+                    .get("result")
+                    .and_then(|r| r.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|first| first.get("results"))
+                    .and_then(|r| r.get("rows"))
+                    .and_then(|r| r.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if let Some(arr) = row.as_array() {
+                        let vals: Vec<DbValue> = arr.iter().map(d1_value_to_db).collect();
+                        out.push(Row { vals });
+                    }
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -432,9 +747,12 @@ impl Connection {
                     .map_err(|e| StoreError::Db(e.to_string()))?;
                 Ok(())
             }
-            BackendKind::Postgres(_) => Err(StoreError::Other(anyhow::anyhow!(
-                "in-process backup is SQLite-only; use pg_dump for PostgreSQL"
-            ))),
+            BackendKind::Postgres(_) | BackendKind::Mysql(_) | BackendKind::D1(_) => {
+                Err(StoreError::Other(anyhow::anyhow!(
+                    "in-process backup is SQLite-only; use native database backup tools for {}",
+                    self.backend_name()
+                )))
+            }
         }
     }
 }
