@@ -214,6 +214,8 @@ pub struct SecurityConfig {
     pub bypass_paths: Vec<String>,
     /// Trust `CF-Connecting-IP` and `CF-IPCountry` headers (default: true).
     pub trust_cf_headers: Option<bool>,
+    /// Optional list of trusted reverse-proxy CIDRs (documentation & validation).
+    pub trusted_proxies: Vec<String>,
     /// Optional header containing verified mTLS client cert Common Name (default: `X-SSL-Client-CN`).
     pub mtls_cn_header: Option<String>,
     /// Optional Cloudflare Turnstile CAPTCHA configuration.
@@ -248,9 +250,16 @@ impl SecurityConfig {
         if matches!(path, "/healthz" | "/livez" | "/readyz") {
             return true;
         }
-        self.bypass_paths
-            .iter()
-            .any(|p| path == p || path.starts_with(p))
+        self.bypass_paths.iter().any(|p| {
+            let p = p.trim_end_matches('/');
+            if p.is_empty() {
+                return false;
+            }
+            path == p
+                || path
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     /// Evaluate global IP & country allow/deny lists. Returns `Ok(())` if allowed,
@@ -292,7 +301,7 @@ impl SecurityConfig {
 
 pub fn valid_country_code(code: &str) -> bool {
     let c = code.trim();
-    c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic())
+    c.eq_ignore_ascii_case("T1") || (c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +341,12 @@ pub struct OAuthSource {
     pub auto_provision: Option<bool>,
     /// Groups granted to auto-provisioned users.
     pub default_groups: Option<Vec<String>>,
+    /// Upstream userinfo claim containing groups (default: `"groups"`).
+    #[serde(default)]
+    pub groups_claim: Option<String>,
+    /// Map upstream group names to local AuthMonkey group names.
+    #[serde(default)]
+    pub group_map: std::collections::BTreeMap<String, String>,
 }
 
 /// A Cloudflare Access-style rule block used inside `include`, `require`, or `exclude`.
@@ -661,7 +676,7 @@ impl Config {
                 Some(f) => Toml::file_exact(f),
                 None => Toml::file("authmonkey.toml"),
             })
-            .merge(Env::prefixed("AUTHMONKEY_"));
+            .merge(Env::prefixed("AUTHMONKEY_").split("__"));
         let cfg: Config = figment.extract()?;
         cfg.validate()?;
         Ok(cfg)

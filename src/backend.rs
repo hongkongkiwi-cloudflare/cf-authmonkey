@@ -471,6 +471,14 @@ impl Connection {
         matches!(self.kind, BackendKind::Postgres(_))
     }
 
+    pub fn is_mysql(&self) -> bool {
+        matches!(self.kind, BackendKind::Mysql(_))
+    }
+
+    pub fn is_d1(&self) -> bool {
+        matches!(self.kind, BackendKind::D1(_))
+    }
+
     pub fn backend_name(&self) -> &'static str {
         match self.kind {
             BackendKind::Sqlite(_) => "sqlite",
@@ -570,7 +578,11 @@ impl Connection {
             BackendKind::D1(d1) => {
                 for stmt in sql.split(';') {
                     let s = stmt.trim();
-                    if s.is_empty() {
+                    if s.is_empty()
+                        || s.eq_ignore_ascii_case("BEGIN")
+                        || s.eq_ignore_ascii_case("COMMIT")
+                        || s.eq_ignore_ascii_case("ROLLBACK")
+                    {
                         continue;
                     }
                     d1.query_raw(s, &[])?;
@@ -731,8 +743,31 @@ impl Connection {
     }
 
     pub fn transaction(&mut self) -> Result<Tx<'_>, StoreError> {
-        self.execute_batch("BEGIN")?;
-        Ok(Tx { conn: self })
+        match &self.kind {
+            BackendKind::Mysql(pool) => {
+                let mut conn = pool.get_conn().map_err(|e| StoreError::Db(e.to_string()))?;
+                conn.query_drop("BEGIN")
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                Ok(Tx {
+                    conn: self,
+                    mysql_conn: Some(RefCell::new(conn)),
+                    committed: false,
+                })
+            }
+            BackendKind::D1(_) => Ok(Tx {
+                conn: self,
+                mysql_conn: None,
+                committed: false,
+            }),
+            BackendKind::Sqlite(_) | BackendKind::Postgres(_) => {
+                self.execute_batch("BEGIN")?;
+                Ok(Tx {
+                    conn: self,
+                    mysql_conn: None,
+                    committed: false,
+                })
+            }
+        }
     }
 
     pub fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
@@ -813,6 +848,8 @@ where
 
 pub struct Tx<'a> {
     conn: &'a Connection,
+    mysql_conn: Option<RefCell<mysql::PooledConn>>,
+    committed: bool,
 }
 
 impl Tx<'_> {
@@ -821,16 +858,44 @@ impl Tx<'_> {
         sql: &str,
         params: P,
     ) -> Result<usize, StoreError> {
+        if let Some(ref mconn) = self.mysql_conn {
+            let params = params.into();
+            let (msql, mparams) = translate_mysql_sql(sql, &params);
+            let mut c = mconn.borrow_mut();
+            c.exec_drop(&msql, mparams)
+                .map_err(|e| StoreError::Db(e.to_string()))?;
+            return Ok(c.affected_rows() as usize);
+        }
         self.conn.execute(sql, params)
     }
 
-    pub fn commit(self) -> Result<(), StoreError> {
+    pub fn commit(mut self) -> Result<(), StoreError> {
+        self.committed = true;
+        if let Some(ref mconn) = self.mysql_conn {
+            return mconn
+                .borrow_mut()
+                .query_drop("COMMIT")
+                .map_err(|e| StoreError::Db(e.to_string()));
+        }
+        if self.conn.is_d1() {
+            return Ok(());
+        }
         self.conn.execute_batch("COMMIT")
     }
 }
 
 impl Drop for Tx<'_> {
     fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(ref mconn) = self.mysql_conn {
+            let _ = mconn.borrow_mut().query_drop("ROLLBACK");
+            return;
+        }
+        if self.conn.is_d1() {
+            return;
+        }
         let _ = self.conn.execute_batch("ROLLBACK");
     }
 }

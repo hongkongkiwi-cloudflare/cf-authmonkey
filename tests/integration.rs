@@ -785,6 +785,8 @@ async fn oauth_oidc_login_flow() {
         scopes: None,
         auto_provision: Some(true),
         default_groups: Some(vec!["idp-users".into()]),
+        groups_claim: None,
+        group_map: Default::default(),
     }];
     // Edition 2024 makes env mutation unsafe; tests are single-threaded here.
     unsafe {
@@ -1936,12 +1938,15 @@ fn unverified_upstream_email_is_not_linked_or_provisioned() {
         scopes: None,
         auto_provision: Some(true),
         default_groups: Some(vec!["users".into()]),
+        groups_claim: None,
+        group_map: Default::default(),
     };
     let unverified = authmonkey::oauth::UpstreamIdentity {
         subject: "s1".into(),
         email: Some("victim@example.com".into()),
         email_verified: false,
         name: "Victim".into(),
+        groups: vec![],
     };
     assert!(matches!(
         authmonkey::oauth::map_identity(&store, &src, &unverified).unwrap(),
@@ -4501,4 +4506,217 @@ async fn turnstile_widget_and_validation_and_config_checks() {
     assert_eq!(cache.backend_name(), "none");
     assert!(cache.ping().is_ok());
     assert!(cache.get("k").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn p0_to_p3_hardening_device_flow_rat_ssrf_and_group_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.security.country_denylist = vec!["T1".into()];
+    cfg.policies = vec![authmonkey::config::Policy {
+        host: "app.example.com".into(),
+        action: "allow".into(),
+        include: vec![authmonkey::config::PolicyRule {
+            groups: vec!["admins".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    assert!(cfg.validate().is_ok());
+    let store = Arc::new(Store::open(&cfg.database).unwrap());
+    let hash = crypto::hash_password(b"correct horse battery").unwrap();
+    store
+        .create_user("alice", &hash, "Alice", "alice@example.com")
+        .unwrap();
+    store.add_group("alice", "admins").unwrap();
+    let router = web::router(web::build_app(cfg, Arc::clone(&store)).unwrap());
+
+    // 1. Tor country code "T1" is blocked when in country_denylist.
+    let tor_resp = send(&router, "GET", "/login", &[("cf-ipcountry", "T1")], "").await;
+    assert_eq!(tor_resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. RFC 7592: DCR returns registration_access_token; GET/DELETE require Bearer RAT.
+    let dcr_resp = send(
+        &router,
+        "POST",
+        "/register",
+        &[("content-type", "application/json")],
+        r#"{"client_name":"CLI Device","redirect_uris":["http://127.0.0.1/cb"],"token_endpoint_auth_method":"none","scope":"openid profile mcp"}"#,
+    )
+    .await;
+    assert_eq!(dcr_resp.status(), StatusCode::CREATED);
+    let dcr_json: serde_json::Value = serde_json::from_str(&body_string(dcr_resp).await).unwrap();
+    let client_id = dcr_json["client_id"].as_str().unwrap().to_string();
+    let rat = dcr_json["registration_access_token"]
+        .as_str()
+        .expect("DCR must return registration_access_token")
+        .to_string();
+
+    // Unauthenticated GET /register/{id} is rejected (401).
+    let no_auth = send(&router, "GET", &format!("/register/{client_id}"), &[], "").await;
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid Bearer RAT succeeds.
+    let auth_hdr = format!("Bearer {rat}");
+    let with_rat = send(
+        &router,
+        "GET",
+        &format!("/register/{client_id}"),
+        &[("authorization", &auth_hdr)],
+        "",
+    )
+    .await;
+    assert_eq!(with_rat.status(), StatusCode::OK);
+
+    // 3. RFC 8628 Device Authorization Grant end-to-end.
+    let da_resp = send(
+        &router,
+        "POST",
+        "/device_authorization",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &format!("client_id={client_id}&scope=openid+profile+mcp"),
+    )
+    .await;
+    assert_eq!(da_resp.status(), StatusCode::OK);
+    let da_json: serde_json::Value = serde_json::from_str(&body_string(da_resp).await).unwrap();
+    let device_code = da_json["device_code"].as_str().unwrap().to_string();
+    let user_code = da_json["user_code"].as_str().unwrap().to_string();
+
+    // Polling before approval returns authorization_pending.
+    let poll_pending = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id={client_id}&device_code={device_code}"
+        ),
+    )
+    .await;
+    assert_eq!(poll_pending.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        body_string(poll_pending)
+            .await
+            .contains("authorization_pending")
+    );
+
+    // Login as alice, approve device code on /device, then poll again -> tokens issued!
+    let login_page = send(&router, "GET", "/login", &[], "").await;
+    let csrf_cookie = cookie_pair(set_cookie(&login_page, "am_csrf").unwrap());
+    let csrf = hidden_csrf(&body_string(login_page).await);
+    let login_post = send(
+        &router,
+        "POST",
+        "/login",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &csrf_cookie),
+        ],
+        &format!("username=alice&password=correct+horse+battery&rd=/&csrf={csrf}"),
+    )
+    .await;
+    assert_eq!(login_post.status(), StatusCode::SEE_OTHER);
+    let session_cookie = cookie_pair(set_cookie(&login_post, "am_session").unwrap());
+    let cf_auth_cookie = cookie_pair(set_cookie(&login_post, "CF_Authorization").unwrap());
+
+    let dev_get = send(
+        &router,
+        "GET",
+        &format!("/device?user_code={user_code}"),
+        &[("cookie", &session_cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(dev_get.status(), StatusCode::OK);
+    let dev_csrf = hidden_csrf(&body_string(dev_get).await);
+    let dev_post = send(
+        &router,
+        "POST",
+        "/device",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &session_cookie),
+        ],
+        &format!("csrf={dev_csrf}&user_code={user_code}&decision=allow"),
+    )
+    .await;
+    assert_eq!(dev_post.status(), StatusCode::OK);
+    assert!(body_string(dev_post).await.contains("Device approved"));
+
+    let poll_ok = send(
+        &router,
+        "POST",
+        "/token",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id={client_id}&device_code={device_code}"
+        ),
+    )
+    .await;
+    assert_eq!(poll_ok.status(), StatusCode::OK);
+    let tok_json: serde_json::Value = serde_json::from_str(&body_string(poll_ok).await).unwrap();
+    assert!(tok_json["access_token"].as_str().is_some());
+    assert!(tok_json["id_token"].as_str().is_some());
+
+    // 4. CF_Authorization revocation: once alice's DB sessions are revoked, CF_Authorization alone is rejected on /api/verify.
+    let v_ok = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("cookie", &cf_auth_cookie),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(v_ok.status(), StatusCode::OK);
+    let alice = store.find_user("alice").unwrap().unwrap();
+    store.delete_all_sessions(alice.id).unwrap();
+    let v_revoked = send(
+        &router,
+        "GET",
+        "/api/verify",
+        &[
+            ("x-forwarded-host", "app.example.com"),
+            ("cookie", &cf_auth_cookie),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(v_revoked.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Webhook SSRF guard rejects private/metadata IPs.
+    assert!(authmonkey::webhooks::is_safe_webhook_url("https://hooks.example.com/ev").is_ok());
+    assert!(authmonkey::webhooks::is_safe_webhook_url("https://169.254.169.254/latest").is_err());
+    assert!(authmonkey::webhooks::is_safe_webhook_url("https://10.0.0.1/hook").is_err());
+
+    // 6. Upstream group_map maps OIDC groups to local AuthMonkey groups.
+    let mut gmap = std::collections::BTreeMap::new();
+    gmap.insert("engineering".into(), "devs".into());
+    let src = authmonkey::config::OAuthSource {
+        id: "corp".into(),
+        label: "Corp".into(),
+        kind: "oidc".into(),
+        discovery_url: Some("https://corp.example.com".into()),
+        client_id: "cid".into(),
+        client_secret_env: "UNUSED".into(),
+        scopes: None,
+        auto_provision: Some(true),
+        default_groups: Some(vec!["staff".into()]),
+        groups_claim: Some("groups".into()),
+        group_map: gmap,
+    };
+    let ident = authmonkey::oauth::UpstreamIdentity {
+        subject: "sub-bob".into(),
+        email: Some("bob@example.com".into()),
+        email_verified: true,
+        name: "Bob".into(),
+        groups: vec!["engineering".into(), "unmapped".into()],
+    };
+    let mapped = authmonkey::oauth::map_identity(&store, &src, &ident).unwrap();
+    assert!(matches!(mapped, authmonkey::oauth::Mapped::User { .. }));
+    let bob_groups = store.list_groups_for_username("bob").unwrap();
+    assert!(bob_groups.contains(&"staff".to_string()));
+    assert!(bob_groups.contains(&"devs".to_string()));
 }

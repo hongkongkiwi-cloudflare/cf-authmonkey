@@ -275,6 +275,44 @@ pub async fn admin_page(
     } else {
         geo_parts.join(" · ")
     };
+    let api_token_rows = app.store.list_api_tokens()?;
+    let api_token_views: Vec<crate::templates::AdminApiTokenView> = api_token_rows
+        .into_iter()
+        .map(|t| crate::templates::AdminApiTokenView {
+            id: t.id,
+            name: t.name,
+            scopes: t.scopes,
+            created_by: t.created_by,
+            expires: if t.expires_at == 0 {
+                "never".to_string()
+            } else if t.expires_at <= now {
+                "expired".to_string()
+            } else {
+                format!("in {}d", (t.expires_at - now) / 86400)
+            },
+            last_used: if t.last_used_at == 0 {
+                "—".to_string()
+            } else {
+                crate::selfservice::fmt_age(now, t.last_used_at)
+            },
+        })
+        .collect();
+    let _ = crate::issuer::ensure_jwt_key(&app.store);
+    let jwt_key_views: Vec<crate::templates::AdminJwtKeyView> = app
+        .store
+        .list_jwt_keys()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|k| crate::templates::AdminJwtKeyView {
+            kid: k.kid,
+            status: if k.retired_at == 0 {
+                "active".to_string()
+            } else {
+                "retired".to_string()
+            },
+            created: crate::selfservice::fmt_age(now, k.created_at),
+        })
+        .collect();
     page(
         AdminTpl {
             username: &user.username,
@@ -282,6 +320,8 @@ pub async fn admin_page(
             audit: &audit_views,
             clients: &client_views,
             service_tokens: &service_token_views,
+            api_tokens: &api_token_views,
+            jwt_keys: &jwt_key_views,
             policies: &policy_views,
             db_backend: app.store.backend_name(),
             cache_backend: app.cache.backend_name(),
@@ -1358,7 +1398,7 @@ pub async fn admin_invite_post(
 pub struct ServiceTokenCreateForm {
     csrf: String,
     name: String,
-    ttl_days: Option<i64>,
+    ttl_days: Option<String>,
 }
 
 /// POST /admin/service-tokens/create — issue a new Cloudflare Access-style service token.
@@ -1386,7 +1426,14 @@ pub async fn admin_service_token_create(
     let client_secret = crate::crypto::hex(&crate::crypto::random_token()?);
     let secret_hash = crate::crypto::hex(&crate::crypto::token_hash(client_secret.as_bytes()));
     let now = crate::now();
-    let expires_at = match f.ttl_days.unwrap_or(0) {
+    let parsed_days = f
+        .ttl_days
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let expires_at = match parsed_days {
         d if d > 0 => now.saturating_add(d.saturating_mul(86400)),
         _ => 0,
     };
@@ -1437,4 +1484,119 @@ pub async fn admin_service_token_delete(
         &format!("id={}", f.id),
     );
     Ok(Redirect::to("/admin#service-tokens").into_response())
+}
+
+#[derive(Deserialize)]
+pub struct AdminApiTokenCreateForm {
+    csrf: String,
+    name: String,
+    scopes: Option<String>,
+    ttl_days: Option<String>,
+}
+
+/// POST /admin/api-tokens/create — create a Bearer API token from the Admin UI.
+pub async fn admin_api_token_create(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<AdminApiTokenCreateForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, Some(&f.csrf)).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let name = f.name.trim();
+    if name.is_empty() || name.len() > 80 {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "API token name must be 1–80 characters.".into(),
+        ));
+    }
+    let scopes = f.scopes.as_deref().unwrap_or("read").trim();
+    let valid = !scopes.is_empty()
+        && scopes
+            .split([',', ' '])
+            .filter(|s| !s.is_empty())
+            .all(|s| s == "admin" || s == "read");
+    if !valid {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Admin",
+            "API token scopes must be 'read' or 'admin'.".into(),
+        ));
+    }
+    let now = crate::now();
+    let parsed_days = f
+        .ttl_days
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let expires_at = if parsed_days > 0 {
+        now.saturating_add(parsed_days.saturating_mul(86400))
+    } else {
+        0
+    };
+    let (_id, raw) = app
+        .store
+        .create_api_token(name, scopes, &admin.username, expires_at)?;
+    let _ = app
+        .store
+        .audit("admin_api_token_created", &admin.username, "", name);
+    Ok(message_page(
+        StatusCode::OK,
+        "API token created",
+        format!(
+            "Store this Bearer token now — it will not be shown again.\n\nAuthorization: Bearer {raw}"
+        ),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct AdminIdForm {
+    csrf: String,
+    id: i64,
+}
+
+/// POST /admin/api-tokens/delete — revoke an API token from the Admin UI.
+pub async fn admin_api_token_delete(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<AdminIdForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, Some(&f.csrf)).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    app.store.delete_api_token(f.id)?;
+    let _ = app.store.audit(
+        "admin_api_token_deleted",
+        &admin.username,
+        "",
+        &format!("id={}", f.id),
+    );
+    Ok(Redirect::to("/admin#policies").into_response())
+}
+
+#[derive(Deserialize)]
+pub struct AdminCsrfOnlyForm {
+    csrf: String,
+}
+
+/// POST /admin/keys/rotate — rotate the active Ed25519 JWT signing key from the Admin UI.
+pub async fn admin_key_rotate(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<AdminCsrfOnlyForm>,
+) -> Result<Response, AppError> {
+    let (admin, _) = match require_admin_csrf(&app, &jar, Some(&f.csrf)).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let key = crate::issuer::rotate_jwt_key(&app.store)?;
+    let _ = app
+        .store
+        .audit("admin_jwt_key_rotated", &admin.username, "", &key.kid);
+    Ok(Redirect::to("/admin#policies").into_response())
 }

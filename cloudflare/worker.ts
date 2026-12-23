@@ -10,7 +10,12 @@ export interface Env {
   AUTHMONKEY_LOG_FORMAT?: string;
   AUTHMONKEY_CACHE__KV_ACCOUNT_ID?: string;
   AUTHMONKEY_CACHE__KV_NAMESPACE_ID?: string;
+  AUTHMONKEY_CACHE__REDIS_URL?: string;
+  AUTHMONKEY_SECURITY__TURNSTILE__ENABLED?: string;
   AUTHMONKEY_SECURITY__TURNSTILE__SITE_KEY?: string;
+  AUTHMONKEY_SECURITY__COUNTRY_ALLOWLIST?: string;
+  AUTHMONKEY_SECURITY__COUNTRY_DENYLIST?: string;
+  AUTHMONKEY_CONTAINER_SHARD?: string;
   CLOUDFLARE_API_TOKEN?: string;
   AUTHMONKEY_TURNSTILE_SECRET?: string;
 }
@@ -18,7 +23,6 @@ export interface Env {
 export class AuthMonkeyContainer extends Container<Env> {
   defaultPort = 7272;
   sleepAfter = "15m";
-
   override envVars: Record<string, string> = {};
 
   constructor(ctx: DurableObjectState<Record<string, unknown>>, env: Env) {
@@ -30,7 +34,11 @@ export class AuthMonkeyContainer extends Container<Env> {
       "AUTHMONKEY_LOG_FORMAT",
       "AUTHMONKEY_CACHE__KV_ACCOUNT_ID",
       "AUTHMONKEY_CACHE__KV_NAMESPACE_ID",
+      "AUTHMONKEY_CACHE__REDIS_URL",
+      "AUTHMONKEY_SECURITY__TURNSTILE__ENABLED",
       "AUTHMONKEY_SECURITY__TURNSTILE__SITE_KEY",
+      "AUTHMONKEY_SECURITY__COUNTRY_ALLOWLIST",
+      "AUTHMONKEY_SECURITY__COUNTRY_DENYLIST",
       "CLOUDFLARE_API_TOKEN",
       "AUTHMONKEY_TURNSTILE_SECRET",
     ];
@@ -46,11 +54,15 @@ export class AuthMonkeyContainer extends Container<Env> {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    // Route all requests to a singleton (or regionally-sharded) AuthMonkey container
-    // while preserving Cloudflare's CF-Connecting-IP and CF-IPCountry headers.
-    const container = getContainer(env.AUTHMONKEY, "primary");
+    // Route to a regional shard (when AUTHMONKEY_CONTAINER_SHARD=colo) or a singleton primary.
+    // Regional sharding requires a shared DB (D1/Postgres/MySQL) + shared cache (KV/Redis).
+    const cf = (request as Request & { cf?: { country?: string; colo?: string } }).cf;
+    const shard =
+      env.AUTHMONKEY_CONTAINER_SHARD === "colo" && cf?.colo
+        ? `colo-${cf.colo}`
+        : "primary";
+    const container = getContainer(env.AUTHMONKEY, shard);
     const headers = new Headers(request.headers);
-    const cf = (request as Request & { cf?: { country?: string } }).cf;
     if (cf?.country && !headers.has("CF-IPCountry")) {
       headers.set("CF-IPCountry", cf.country);
     }

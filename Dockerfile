@@ -19,6 +19,8 @@ ENV AUTHMONKEY_LISTEN=0.0.0.0:7272 \
     AUTHMONKEY_PUBLIC_URL=http://localhost:7272 \
     AUTHMONKEY_DATABASE=/var/lib/authmonkey/authmonkey.db
 EXPOSE 7272
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/authmonkey", "healthcheck"]
 VOLUME ["/var/lib/authmonkey"]
 ENTRYPOINT ["authmonkey"]
 CMD ["serve"]

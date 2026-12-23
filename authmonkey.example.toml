@@ -46,7 +46,7 @@ mtls_cn_header = "X-SSL-Client-CN"
 # [security.turnstile]
 # enabled = true
 # site_key = "0x4AAAAAAA..."
-# secret_env = "AUTHMONKEY_TURNSTILE_SECRET"
+# secret_key_env = "AUTHMONKEY_TURNSTILE_SECRET"
 
 # --- OAuth 2.1 / OIDC / MCP Clients ---
 [[clients]]

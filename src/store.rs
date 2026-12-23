@@ -81,7 +81,7 @@ fn backoff_secs_limit(fail_count: i64, threshold: i64, base: i64, max: i64) -> i
 
 fn is_unique_violation(e: &StoreError) -> bool {
     let s = e.to_string().to_lowercase();
-    s.contains("unique") || s.contains("duplicate key")
+    s.contains("unique") || s.contains("duplicate key") || s.contains("duplicate entry")
 }
 
 /// All state lives in the selected database behind one mutex. Statements are
@@ -965,6 +965,15 @@ impl Store {
 
     /// Like `session_user`, but also rejects sessions idle longer than
     /// `idle_secs` (0 disables idle expiry).
+    pub fn user_has_active_session(&self, user_id: i64, now: i64) -> Result<bool, StoreError> {
+        let count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1 AND expires_at > ?2",
+            params![user_id, now],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     pub fn session_user_idle(
         &self,
         token_hash: &[u8],
@@ -1273,8 +1282,27 @@ impl Store {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<i64>, StoreError> {
-        Ok(self
-            .conn()
+        let conn = self.conn();
+        if conn.is_mysql() {
+            let uid: Option<i64> = conn
+                .query_row(
+                    "SELECT user_id FROM password_resets WHERE token_hash = ?1 AND expires_at > ?2",
+                    params![token_hash, now],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = uid {
+                let deleted = conn.execute(
+                    "DELETE FROM password_resets WHERE token_hash = ?1 AND expires_at > ?2",
+                    params![token_hash, now],
+                )?;
+                if deleted > 0 {
+                    return Ok(Some(id));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(conn
             .query_row(
                 "DELETE FROM password_resets WHERE token_hash = ?1 AND expires_at > ?2 RETURNING user_id",
                 params![token_hash, now],
@@ -1483,8 +1511,38 @@ impl Store {
 
     /// Single-use: consumed rows are deleted.
     pub fn consume_code(&self, code_hash: &str, now: i64) -> Result<Option<CodeGrant>, StoreError> {
-        Ok(self
-            .conn()
+        let conn = self.conn();
+        if conn.is_mysql() {
+            let grant = conn
+                .query_row(
+                    "SELECT user_id, client_id, redirect_uri, scope, code_challenge, resource, nonce
+                     FROM authorization_codes WHERE code_hash = ?1 AND expires_at > ?2",
+                    params![code_hash, now],
+                    |r| {
+                        Ok(CodeGrant {
+                            user_id: r.get(0)?,
+                            client_id: r.get(1)?,
+                            redirect_uri: r.get(2)?,
+                            scope: r.get(3)?,
+                            code_challenge: r.get(4)?,
+                            resource: r.get(5)?,
+                            nonce: r.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(g) = grant {
+                let deleted = conn.execute(
+                    "DELETE FROM authorization_codes WHERE code_hash = ?1 AND expires_at > ?2",
+                    params![code_hash, now],
+                )?;
+                if deleted > 0 {
+                    return Ok(Some(g));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(conn
             .query_row(
                 "DELETE FROM authorization_codes WHERE code_hash = ?1 AND expires_at > ?2
                  RETURNING user_id, client_id, redirect_uri, scope, code_challenge, resource, nonce",
@@ -1698,6 +1756,27 @@ impl Store {
             "DELETE FROM pushed_auth_requests WHERE expires_at <= ?1",
             params![now],
         )?;
+        if conn.is_mysql() {
+            let payload: Option<String> = conn
+                .query_row(
+                    "SELECT payload FROM pushed_auth_requests
+                     WHERE request_uri = ?1 AND client_id = ?2 AND expires_at > ?3",
+                    params![request_uri, client_id, now],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(p) = payload {
+                let deleted = conn.execute(
+                    "DELETE FROM pushed_auth_requests
+                     WHERE request_uri = ?1 AND client_id = ?2 AND expires_at > ?3",
+                    params![request_uri, client_id, now],
+                )?;
+                if deleted > 0 {
+                    return Ok(Some(p));
+                }
+            }
+            return Ok(None);
+        }
         let payload: Option<String> = conn
             .query_row(
                 "DELETE FROM pushed_auth_requests
@@ -1868,8 +1947,27 @@ impl Store {
         hash: &str,
         now: i64,
     ) -> Result<Option<(String, String)>, StoreError> {
-        Ok(self
-            .conn()
+        let conn = self.conn();
+        if conn.is_mysql() {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT email, rd FROM magic_links WHERE token_hash = ?1 AND expires_at > ?2",
+                    params![hash, now],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some(val) = row {
+                let deleted = conn.execute(
+                    "DELETE FROM magic_links WHERE token_hash = ?1 AND expires_at > ?2",
+                    params![hash, now],
+                )?;
+                if deleted > 0 {
+                    return Ok(Some(val));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(conn
             .query_row(
                 "DELETE FROM magic_links WHERE token_hash = ?1 AND expires_at > ?2 RETURNING email, rd",
                 params![hash, now],
@@ -2285,8 +2383,29 @@ impl Store {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<(String, String)>, StoreError> {
-        Ok(self
-            .conn()
+        let conn = self.conn();
+        if conn.is_mysql() {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT email, groups FROM invitations
+                     WHERE token_hash = ?1 AND used_at = 0 AND expires_at > ?2",
+                    params![token_hash, now],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some(val) = row {
+                let updated = conn.execute(
+                    "UPDATE invitations SET used_at = ?2
+                     WHERE token_hash = ?1 AND used_at = 0 AND expires_at > ?2",
+                    params![token_hash, now],
+                )?;
+                if updated > 0 {
+                    return Ok(Some(val));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(conn
             .query_row(
                 "UPDATE invitations SET used_at = ?2
                  WHERE token_hash = ?1 AND used_at = 0 AND expires_at > ?2
@@ -2348,8 +2467,29 @@ impl Store {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<(i64, String)>, StoreError> {
-        Ok(self
-            .conn()
+        let conn = self.conn();
+        if conn.is_mysql() {
+            let row: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT user_id, email FROM email_verifications
+                     WHERE token_hash = ?1 AND expires_at > ?2",
+                    params![token_hash, now],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some(val) = row {
+                let deleted = conn.execute(
+                    "DELETE FROM email_verifications
+                     WHERE token_hash = ?1 AND expires_at > ?2",
+                    params![token_hash, now],
+                )?;
+                if deleted > 0 {
+                    return Ok(Some(val));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(conn
             .query_row(
                 "DELETE FROM email_verifications
                  WHERE token_hash = ?1 AND expires_at > ?2
@@ -2448,13 +2588,20 @@ impl Store {
              VALUES (?1, ?2, ?3)",
             params![user_id, password_hash, crate::now()],
         )?;
-        conn.execute(
-            "DELETE FROM password_history
-             WHERE user_id = ?1 AND id NOT IN (
-                SELECT id FROM password_history WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2
-             )",
-            params![user_id, keep],
-        )?;
+        let keep_ids: Vec<i64> = conn
+            .prepare(
+                "SELECT id FROM password_history WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )?
+            .query_map(params![user_id, keep], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if keep_ids.len() == keep as usize
+            && let Some(&cutoff_id) = keep_ids.last()
+        {
+            conn.execute(
+                "DELETE FROM password_history WHERE user_id = ?1 AND id < ?2",
+                params![user_id, cutoff_id],
+            )?;
+        }
         Ok(())
     }
 
@@ -2485,13 +2632,20 @@ impl Store {
                  VALUES (?1, ?2, ?3)",
                 params![id, old_hash, crate::now()],
             )?;
-            conn.execute(
-                "DELETE FROM password_history
-                 WHERE user_id = ?1 AND id NOT IN (
-                    SELECT id FROM password_history WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2
-                 )",
-                params![id, keep],
-            )?;
+            let keep_ids: Vec<i64> = conn
+                .prepare(
+                    "SELECT id FROM password_history WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2",
+                )?
+                .query_map(params![id, keep], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if keep_ids.len() == keep as usize
+                && let Some(&cutoff_id) = keep_ids.last()
+            {
+                conn.execute(
+                    "DELETE FROM password_history WHERE user_id = ?1 AND id < ?2",
+                    params![id, cutoff_id],
+                )?;
+            }
         }
         Ok(true)
     }

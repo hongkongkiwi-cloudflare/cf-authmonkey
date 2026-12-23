@@ -23,7 +23,52 @@ fn http_agent() -> ureq::Agent {
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(5))
         .timeout_write(Duration::from_secs(5))
+        .redirects(0)
         .build()
+}
+
+/// Validate a webhook URL against SSRF (blocks link-local/metadata/RFC1918 IP literals,
+/// allows HTTPS and explicit loopback for local testing).
+pub fn is_safe_webhook_url(url: &str) -> Result<(), String> {
+    if crate::config::is_loopback_uri(url) {
+        return Ok(());
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("webhook url must be https (or loopback http)".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("webhook url has invalid authority".into());
+    }
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("webhook url is missing host".into());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if blocked {
+            return Err("webhook url cannot target private or link-local IP addresses".into());
+        }
+    }
+    Ok(())
 }
 
 fn deliver(hook: &WebhookRow, event: &str, event_id: i64, body: &str) -> (i64, String, i64) {

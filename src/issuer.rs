@@ -109,6 +109,7 @@ pub async fn metadata(State(app): State<Arc<App>>) -> Response {
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
         "pushed_authorization_request_endpoint": format!("{base}/par"),
+        "device_authorization_endpoint": format!("{base}/device_authorization"),
         "require_pushed_authorization_requests": false,
         "token_endpoint": format!("{base}/token"),
         "userinfo_endpoint": format!("{base}/userinfo"),
@@ -118,7 +119,12 @@ pub async fn metadata(State(app): State<Arc<App>>) -> Response {
         "end_session_endpoint": format!("{base}/logout"),
         "scopes_supported": SUPPORTED_SCOPES,
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+        "grant_types_supported": [
+            "authorization_code",
+            "refresh_token",
+            "client_credentials",
+            "urn:ietf:params:oauth:grant-type:device_code",
+        ],
         "subject_types_supported": ["public", "pairwise"],
         "id_token_signing_alg_values_supported": ["EdDSA"],
         "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "at_hash", "name", "email", "groups", "nonce"],
@@ -279,10 +285,16 @@ pub fn jwt_keys_for_jwks(store: &Store) -> anyhow::Result<Vec<crate::store::JwtK
         .collect())
 }
 
-/// Verify a compact JWT against any known signing key (active or retired).
+/// Verify a compact JWT against any known signing key (active or retired) and check `exp`.
 pub fn jwt_verify_any(store: &Store, token: &str) -> anyhow::Result<bool> {
+    let now = crate::now();
     for key in store.list_jwt_keys()? {
-        if crypto::jwt_verify(&key.seed, token).is_some() {
+        if let Some(claims) = crypto::jwt_verify(&key.seed, token) {
+            if let Some(exp) = claims.get("exp").and_then(|v| v.as_i64())
+                && exp < now
+            {
+                return Ok(false);
+            }
             return Ok(true);
         }
     }
@@ -350,7 +362,7 @@ pub fn dispatch_backchannel_logout(app: &App, username: &str) {
             let uri = c
                 .backchannel_logout_uri
                 .as_deref()
-                .filter(|u| u.starts_with("https://") || loopback(u))?;
+                .filter(|u| crate::webhooks::is_safe_webhook_url(u).is_ok())?;
             Some((c.id.clone(), uri.to_string(), username.to_string()))
         })
         .collect();
@@ -484,7 +496,38 @@ fn loopback(uri: &str) -> bool {
     crate::config::is_loopback_uri(uri)
 }
 
-/// Extract `Authorization: Basic` credentials, falling back to form fields.
+fn url_decode_form(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    && let Ok(val) = u8::from_str_radix(hex_str, 16)
+                {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Extract `Authorization: Basic` credentials (URL-decoded per RFC 6749 §2.3.1),
+/// falling back to form fields.
 fn client_credentials(
     headers: &HeaderMap,
     form_id: Option<&str>,
@@ -499,20 +542,18 @@ fn client_credentials(
         && let Ok(s) = String::from_utf8(raw)
         && let Some((id, secret)) = s.split_once(':')
     {
-        return (Some(id.to_string()), Some(secret.to_string()));
+        return (Some(url_decode_form(id)), Some(url_decode_form(secret)));
     }
     (form_id.map(str::to_owned), form_secret.map(str::to_owned))
 }
 
-fn request_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("direct")
-        .to_owned()
+fn request_ip(headers: &HeaderMap, sec: &crate::config::SecurityConfig) -> String {
+    let ip = crate::security::client_ip(headers, sec);
+    if ip.is_empty() {
+        "direct".to_owned()
+    } else {
+        ip
+    }
 }
 
 /// Authenticate a client. Returns the client or an HTTP status.
@@ -529,7 +570,11 @@ fn authenticate_client(
         return Err(unauthorized_client("client authentication required"));
     };
     let now = crate::now();
-    let key = format!("client:{}:{}", id.to_ascii_lowercase(), request_ip(headers));
+    let key = format!(
+        "client:{}:{}",
+        id.to_ascii_lowercase(),
+        request_ip(headers, &app.cfg.security)
+    );
     if let Some(wait) = app
         .store
         .throttle_check(&key, now)
@@ -1326,6 +1371,7 @@ pub struct TokenForm {
     pub refresh_token: Option<String>,
     pub scope: Option<String>,
     pub resource: Option<String>,
+    pub device_code: Option<String>,
 }
 
 pub async fn token(
@@ -1534,10 +1580,102 @@ pub async fn token(
             )?;
             Ok(json_response(body, StatusCode::OK))
         }
+        "urn:ietf:params:oauth:grant-type:device_code" => {
+            let Some(dc) = f.device_code.as_deref().filter(|s| !s.is_empty()) else {
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "device_code is required",
+                ));
+            };
+            let key = format!("dc:{}", hash_token(dc));
+            let Some(raw) = app.store.kv_get(&key)? else {
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "expired_token",
+                    "device_code is invalid or expired",
+                ));
+            };
+            let mut rec: DeviceAuthRecord = serde_json::from_str(&raw)
+                .map_err(|e| AppError::from(anyhow::anyhow!("corrupt device record: {e}")))?;
+            if rec.client_id != client.id {
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "device_code does not belong to this client",
+                ));
+            }
+            let now = crate::now();
+            if now >= rec.expires_at {
+                app.store.kv_set(&key, "")?;
+                return Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "expired_token",
+                    "device_code has expired",
+                ));
+            }
+            match rec.status.as_str() {
+                "pending" => {
+                    if rec.last_polled > 0 && now < rec.last_polled + 5 {
+                        return Ok(token_error(
+                            StatusCode::BAD_REQUEST,
+                            "slow_down",
+                            "polling too frequently",
+                        ));
+                    }
+                    rec.last_polled = now;
+                    app.store
+                        .kv_set(&key, &serde_json::to_string(&rec).unwrap_or_default())?;
+                    Ok(token_error(
+                        StatusCode::BAD_REQUEST,
+                        "authorization_pending",
+                        "the user has not yet approved this device",
+                    ))
+                }
+                "denied" => {
+                    app.store.kv_set(&key, "")?;
+                    Ok(token_error(
+                        StatusCode::BAD_REQUEST,
+                        "access_denied",
+                        "the user denied the device authorization request",
+                    ))
+                }
+                "approved" => {
+                    app.store.kv_set(&key, "")?;
+                    let Some(uid) = rec.user_id else {
+                        return Ok(token_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "device approval missing user",
+                        ));
+                    };
+                    match app.store.find_user_by_id(uid)? {
+                        Some(u) if u.enabled => {}
+                        _ => {
+                            return Ok(token_error(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_grant",
+                                "account is disabled or missing",
+                            ));
+                        }
+                    }
+                    let body =
+                        issue_tokens(&app, Some(uid), &client.id, &rec.scope, &rec.resource, None)?;
+                    app.store
+                        .audit("oauth_device_token_issued", &client.id, "", "device_code")?;
+                    Ok(json_response(body, StatusCode::OK))
+                }
+                _ => Ok(token_error(
+                    StatusCode::BAD_REQUEST,
+                    "expired_token",
+                    "device_code is invalid",
+                )),
+            }
+        }
         _ => Ok(token_error(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
-            "grant_type must be authorization_code, refresh_token or client_credentials",
+            "grant_type must be authorization_code, refresh_token, client_credentials or urn:ietf:params:oauth:grant-type:device_code",
         )),
     }
 }
@@ -1602,7 +1740,10 @@ pub async fn introspect(
         "token_type": "Bearer",
     });
     if let Some(name) = info.username {
-        body["sub"] = json!(name);
+        let sub = jwt_seed(&app.store)
+            .map(|seed| subject_for_client(&app, &seed, &info.client_id, &name))
+            .unwrap_or_else(|_| name.clone());
+        body["sub"] = json!(sub);
         body["username"] = json!(name);
     } else {
         body["sub"] = json!(info.client_id);
@@ -1739,7 +1880,10 @@ pub async fn userinfo(
             "openid scope is required",
         ));
     }
-    let mut body = json!({ "sub": user.username });
+    let sub = jwt_seed(&app.store)
+        .map(|seed| subject_for_client(&app, &seed, &info.client_id, &user.username))
+        .unwrap_or_else(|_| user.username.clone());
+    let mut body = json!({ "sub": sub });
     if scopes.contains(&"profile") && !user.display_name.is_empty() {
         body["name"] = json!(user.display_name);
     }
@@ -1775,7 +1919,7 @@ pub async fn register(
             "dynamic registration is disabled",
         ));
     }
-    let ip = request_ip(&headers);
+    let ip = request_ip(&headers, &app.cfg.security);
     let now = crate::now();
     let dcr_key = (ip != "direct").then(|| format!("dcr:{ip}"));
     if let Some(key) = &dcr_key {
@@ -1868,6 +2012,9 @@ pub async fn register(
         source: "dcr".into(),
     };
     app.store.upsert_client(&client)?;
+    let rat = crypto::hex(&crypto::random_token()?);
+    app.store
+        .kv_set(&format!("dcr_rat:{client_id}"), &hash_token(&rat))?;
     app.store
         .audit("oauth_client_registered", &client.id, "", &client.name)?;
     let mut body = json!({
@@ -1879,6 +2026,8 @@ pub async fn register(
         "response_types": ["code"],
         "scope": scopes.join(" "),
         "token_endpoint_auth_method": auth_method,
+        "registration_access_token": rat,
+        "registration_client_uri": format!("{}/register/{client_id}", app.cfg.base_url()),
     });
     if let Some(secret) = secret {
         body["client_secret"] = json!(secret);
@@ -1886,27 +2035,52 @@ pub async fn register(
     Ok(json_response(body, StatusCode::CREATED))
 }
 
-// ---- RFC 7592 dynamic client management (basic client auth) ----
+// ---- RFC 7592 dynamic client management (registration_access_token Bearer auth) ----
 
 fn dcr_client_auth(app: &App, headers: &HeaderMap, id: &str) -> Result<Client, Response> {
+    let Some(bearer) = bearer_token(headers) else {
+        return Err(bearer_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "registration_access_token required",
+        ));
+    };
     let client = app
         .store
         .find_client(id)
         .map_err(|e| AppError::from(e).into_response())?
-        .ok_or_else(|| token_error(StatusCode::NOT_FOUND, "invalid_client", "unknown client"))?;
-    let (auth_id, secret) = client_credentials(headers, None, None);
-    if auth_id.as_deref() != Some(id) {
-        return Err(unauthorized_client("client authentication required"));
+        .ok_or_else(|| {
+            bearer_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "invalid registration access token",
+            )
+        })?;
+    if client.source != "dcr" {
+        return Err(bearer_error(
+            StatusCode::FORBIDDEN,
+            "invalid_client",
+            "only dynamically registered clients can be managed via RFC 7592",
+        ));
     }
-    if !client.secret_hash.is_empty() {
-        let Some(secret) = secret else {
-            return Err(unauthorized_client("client secret required"));
-        };
-        if !ct_eq_str(&hash_token(&secret), &client.secret_hash) {
-            return Err(unauthorized_client("bad client secret"));
-        }
-    } else if secret.is_some_and(|s| !s.is_empty()) {
-        return Err(unauthorized_client("client has no secret"));
+    let stored_hash = app
+        .store
+        .kv_get(&format!("dcr_rat:{id}"))
+        .map_err(|e| AppError::from(e).into_response())?
+        .filter(|h| !h.is_empty());
+    let Some(stored_hash) = stored_hash else {
+        return Err(bearer_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "registration access token is not valid",
+        ));
+    };
+    if !ct_eq_str(&hash_token(bearer), &stored_hash) {
+        return Err(bearer_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "invalid registration access token",
+        ));
     }
     Ok(client)
 }
@@ -2004,8 +2178,243 @@ pub async fn dcr_delete(
         Err(resp) => return Ok(resp),
     };
     app.store.delete_client(&client.id)?;
+    let _ = app.store.kv_set(&format!("dcr_rat:{}", client.id), "");
     let _ = app.store.revoke_all_client_tokens(&client.id);
     app.store
         .audit("oauth_client_deleted", &client.id, "", &client.name)?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// ---- RFC 8628 Device Authorization Grant ----
+
+const DEVICE_CODE_TTL: i64 = 600;
+
+#[derive(Serialize, Deserialize)]
+struct DeviceAuthRecord {
+    client_id: String,
+    scope: String,
+    resource: String,
+    user_code: String,
+    expires_at: i64,
+    status: String, // "pending" | "approved" | "denied"
+    user_id: Option<i64>,
+    last_polled: i64,
+}
+
+#[derive(Deserialize)]
+pub struct DeviceAuthForm {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub scope: Option<String>,
+    pub resource: Option<String>,
+}
+
+fn format_user_code(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
+    let mut s = String::with_capacity(9);
+    for (i, b) in bytes.iter().take(8).enumerate() {
+        if i == 4 {
+            s.push('-');
+        }
+        s.push(ALPHABET[(*b as usize) % ALPHABET.len()] as char);
+    }
+    s
+}
+
+fn normalize_user_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+pub async fn device_authorization(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(f): Form<DeviceAuthForm>,
+) -> Result<Response, AppError> {
+    let client = match authenticate_client(
+        &app,
+        &headers,
+        f.client_id.as_deref(),
+        f.client_secret.as_deref(),
+        false,
+    ) {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(scopes) = valid_scope(f.scope.as_deref().unwrap_or("")) else {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "unsupported scope",
+        ));
+    };
+    if scopes.iter().any(|s| !client.scopes.contains(s)) {
+        return Ok(token_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "scope exceeds what this client may request",
+        ));
+    }
+    let raw_dc = crypto::hex(&crypto::random_token()?);
+    let user_code = format_user_code(&crypto::random_token()?);
+    let dc_hash = hash_token(&raw_dc);
+    let now = crate::now();
+    let rec = DeviceAuthRecord {
+        client_id: client.id.clone(),
+        scope: scopes.join(" "),
+        resource: f.resource.unwrap_or_default(),
+        user_code: user_code.clone(),
+        expires_at: now + DEVICE_CODE_TTL,
+        status: "pending".into(),
+        user_id: None,
+        last_polled: 0,
+    };
+    let serialized = serde_json::to_string(&rec)
+        .map_err(|e| AppError::from(anyhow::anyhow!("serialize device code: {e}")))?;
+    app.store.kv_set(&format!("dc:{dc_hash}"), &serialized)?;
+    app.store
+        .kv_set(&format!("du:{}", normalize_user_code(&user_code)), &dc_hash)?;
+    let base = app.cfg.base_url();
+    let body = json!({
+        "device_code": raw_dc,
+        "user_code": user_code,
+        "verification_uri": format!("{base}/device"),
+        "verification_uri_complete": format!("{base}/device?user_code={user_code}"),
+        "expires_in": DEVICE_CODE_TTL,
+        "interval": 5,
+    });
+    Ok(json_response(body, StatusCode::OK))
+}
+
+#[derive(Deserialize)]
+pub struct DeviceQuery {
+    pub user_code: Option<String>,
+}
+
+pub async fn device_get(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Query(q): Query<DeviceQuery>,
+) -> Result<Response, AppError> {
+    let Some((user, token_hash)) = current_session(&app, &jar).await? else {
+        let mut target = "/device".to_string();
+        if let Some(uc) = q.user_code.as_deref().filter(|s| !s.is_empty()) {
+            target.push_str(&format!("?user_code={}", percent_encode(uc)));
+        }
+        return Ok(Redirect::to(&format!("/login?rd={}", percent_encode(&target))).into_response());
+    };
+    let csrf = app.store.session_csrf(&token_hash)?;
+    page(
+        crate::templates::DeviceTpl {
+            username: &user.username,
+            csrf: &csrf,
+            user_code: q.user_code.as_deref().unwrap_or(""),
+            error: "",
+            message: "",
+        },
+        StatusCode::OK,
+    )
+}
+
+#[derive(Deserialize)]
+pub struct DeviceVerifyForm {
+    pub csrf: String,
+    pub user_code: String,
+    pub decision: Option<String>,
+}
+
+pub async fn device_post(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    Form(f): Form<DeviceVerifyForm>,
+) -> Result<Response, AppError> {
+    let Some((user, token_hash)) = current_session(&app, &jar).await? else {
+        return Ok(Redirect::to("/login?rd=%2Fdevice").into_response());
+    };
+    let csrf = app.store.session_csrf(&token_hash)?;
+    if !ct_eq_str(f.csrf.trim(), &csrf) {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Device Authorization",
+            "Missing or invalid CSRF token.".into(),
+        ));
+    }
+    let norm = normalize_user_code(&f.user_code);
+    let du_key = format!("du:{norm}");
+    let Some(dc_hash) = app.store.kv_get(&du_key)?.filter(|s| !s.is_empty()) else {
+        return page(
+            crate::templates::DeviceTpl {
+                username: &user.username,
+                csrf: &csrf,
+                user_code: &f.user_code,
+                error: "Device code not found or expired.",
+                message: "",
+            },
+            StatusCode::BAD_REQUEST,
+        );
+    };
+    let dc_key = format!("dc:{dc_hash}");
+    let Some(raw) = app.store.kv_get(&dc_key)?.filter(|s| !s.is_empty()) else {
+        return page(
+            crate::templates::DeviceTpl {
+                username: &user.username,
+                csrf: &csrf,
+                user_code: &f.user_code,
+                error: "Device code expired.",
+                message: "",
+            },
+            StatusCode::BAD_REQUEST,
+        );
+    };
+    let mut rec: DeviceAuthRecord = serde_json::from_str(&raw)
+        .map_err(|e| AppError::from(anyhow::anyhow!("corrupt device record: {e}")))?;
+    if crate::now() >= rec.expires_at || rec.status != "pending" {
+        return page(
+            crate::templates::DeviceTpl {
+                username: &user.username,
+                csrf: &csrf,
+                user_code: &f.user_code,
+                error: "Device code has already been used or expired.",
+                message: "",
+            },
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    if f.decision.as_deref() == Some("deny") {
+        rec.status = "denied".into();
+        app.store
+            .kv_set(&dc_key, &serde_json::to_string(&rec).unwrap_or_default())?;
+        app.store.kv_set(&du_key, "")?;
+        app.store
+            .audit("oauth_device_denied", &user.username, "", &rec.client_id)?;
+        return page(
+            crate::templates::DeviceTpl {
+                username: &user.username,
+                csrf: &csrf,
+                user_code: "",
+                error: "",
+                message: "Device authorization request denied.",
+            },
+            StatusCode::OK,
+        );
+    }
+    rec.status = "approved".into();
+    rec.user_id = Some(user.id);
+    app.store
+        .kv_set(&dc_key, &serde_json::to_string(&rec).unwrap_or_default())?;
+    app.store.kv_set(&du_key, "")?;
+    app.store
+        .audit("oauth_device_approved", &user.username, "", &rec.client_id)?;
+    page(
+        crate::templates::DeviceTpl {
+            username: &user.username,
+            csrf: &csrf,
+            user_code: "",
+            error: "",
+            message: "Device approved. You may now return to your CLI or device.",
+        },
+        StatusCode::OK,
+    )
 }

@@ -165,6 +165,15 @@ pub fn router(app: App) -> Router {
             "/admin/service-tokens/delete",
             post(crate::admin::admin_service_token_delete),
         )
+        .route(
+            "/admin/api-tokens/create",
+            post(crate::admin::admin_api_token_create),
+        )
+        .route(
+            "/admin/api-tokens/delete",
+            post(crate::admin::admin_api_token_delete),
+        )
+        .route("/admin/keys/rotate", post(crate::admin::admin_key_rotate))
         .route("/admin/users/create", post(crate::admin::users_create))
         .route("/admin/users/delete", post(crate::admin::users_delete))
         .route("/admin/users/password", post(crate::admin::users_password))
@@ -278,6 +287,14 @@ pub fn router(app: App) -> Router {
         .route(
             "/par",
             post(crate::issuer::par).options(crate::issuer::cors_preflight),
+        )
+        .route(
+            "/device_authorization",
+            post(crate::issuer::device_authorization).options(crate::issuer::cors_preflight),
+        )
+        .route(
+            "/device",
+            get(crate::issuer::device_get).post(crate::issuer::device_post),
         )
         .route(
             "/introspect",
@@ -609,12 +626,12 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> 
 }
 
 fn remote_ip(headers: &HeaderMap) -> String {
-    header_str(headers, &HeaderName::from_static("x-forwarded-for"))
-        .and_then(|v| v.split(',').next())
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-        .unwrap_or("direct")
-        .to_owned()
+    let ip = crate::security::client_ip(headers, &crate::config::SecurityConfig::default());
+    if ip.is_empty() {
+        "direct".to_owned()
+    } else {
+        ip
+    }
 }
 
 pub(crate) fn ip_throttle_key(headers: &HeaderMap) -> Option<String> {
@@ -970,11 +987,11 @@ async fn login_post(
         .unwrap_or_else(|| identifier.clone());
     let ip_key = ip_throttle_key(&headers);
 
-    if let Some(wait) = app.store.throttle_check(&throttle_key, now)? {
+    if let Some(wait) = app.throttle_check_dist(&throttle_key, now)? {
         return Ok(locked_login_page(&app, &rd, form.csrf.as_deref(), wait));
     }
     if let Some(key) = &ip_key
-        && let Some(wait) = app.store.throttle_check(key, now)?
+        && let Some(wait) = app.throttle_check_dist(key, now)?
     {
         return Ok(message_page(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1050,34 +1067,15 @@ async fn login_post(
                 &remote_ip(&headers),
                 "",
             )?;
-            let jar = jar.add(auth_cookie(
-                &app.cfg,
-                app.cfg.cookie_name(),
-                &crypto::hex(&token),
-                app.cfg.session_ttl(),
-            ));
-            let jar = if let Ok(cf_jwt) = sign_access_assertion(
+            let jar = add_session_cookies(
                 &app,
-                &app.cfg.public_url,
+                jar,
+                &token,
                 &user_auth.username,
                 &user_auth.display_name,
                 &user_auth.email,
-                &app.store
-                    .list_groups_for_username(&user_auth.username)
-                    .unwrap_or_default(),
-                None,
-                None,
                 now,
-            ) {
-                jar.add(auth_cookie(
-                    &app.cfg,
-                    CF_AUTH_COOKIE,
-                    &cf_jwt,
-                    app.cfg.session_ttl(),
-                ))
-            } else {
-                jar
-            };
+            );
             let target = post_login_target(&app, id, &rd)?;
             Ok((jar, Redirect::to(&target)).into_response())
         }
@@ -1148,9 +1146,9 @@ fn deny_login(
     disabled: bool,
 ) -> Response {
     let now = crate::now();
-    let _ = app.store.throttle_fail(&throttle_key, now);
+    let _ = app.throttle_fail_dist(&throttle_key, now, 5, 15, 900);
     if let Some(key) = &ip_key {
-        let _ = app.store.throttle_fail_limit(key, now, 30, 15, 900);
+        let _ = app.throttle_fail_dist(key, now, 30, 15, 900);
     }
     let detail = if disabled { "disabled" } else { "" };
     let _ = app
@@ -1184,6 +1182,64 @@ fn deny_login(
     ) {
         Ok(resp) => resp,
         Err(e) => e.into_response(),
+    }
+}
+
+impl App {
+    /// Check both the primary store and optional distributed cache (Redis / Cloudflare KV)
+    /// for an active rate-limit lockout.
+    pub fn throttle_check_dist(
+        &self,
+        key: &str,
+        now: i64,
+    ) -> Result<Option<i64>, crate::store::StoreError> {
+        if self.cache.is_enabled() {
+            let lock_key = format!("throttle:lock:{key}");
+            if let Ok(Some(until_str)) = self.cache.get(&lock_key)
+                && let Ok(until) = until_str.parse::<i64>()
+                && until > now
+            {
+                return Ok(Some(until - now));
+            }
+        }
+        self.store.throttle_check(key, now)
+    }
+
+    /// Record a failed attempt in the primary store and, when configured, mirror the
+    /// counter and lockout window into Redis / Cloudflare KV for multi-replica enforcement.
+    pub fn throttle_fail_dist(
+        &self,
+        key: &str,
+        now: i64,
+        threshold: i64,
+        base_secs: i64,
+        max_secs: i64,
+    ) -> Result<(), crate::store::StoreError> {
+        self.store
+            .throttle_fail_limit(key, now, threshold, base_secs, max_secs)?;
+        if self.cache.is_enabled() {
+            let cnt_key = format!("throttle:cnt:{key}");
+            if let Ok(cnt) = self.cache.incr_ex(&cnt_key, 900)
+                && cnt >= threshold
+            {
+                let exp = (cnt - threshold).clamp(0, 6) as u32;
+                let wait = (base_secs * (1i64 << exp)).min(max_secs);
+                let lock_key = format!("throttle:lock:{key}");
+                let _ = self
+                    .cache
+                    .set_ex(&lock_key, &(now + wait).to_string(), wait as u64);
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear lockout state in both the primary store and optional distributed cache.
+    pub fn throttle_clear_dist(&self, key: &str) -> Result<(), crate::store::StoreError> {
+        if self.cache.is_enabled() {
+            let _ = self.cache.del(&format!("throttle:cnt:{key}"));
+            let _ = self.cache.del(&format!("throttle:lock:{key}"));
+        }
+        self.store.throttle_clear(key)
     }
 }
 
@@ -1453,12 +1509,12 @@ async fn oauth_callback(
             )?;
             app.store
                 .audit("login_oauth_success", &username, &src.id, "")?;
-            let jar = jar.add(auth_cookie(
-                &app.cfg,
-                app.cfg.cookie_name(),
-                &crypto::hex(&token),
-                app.cfg.session_ttl(),
-            ));
+            let (display_name, email) = app
+                .store
+                .find_user_by_id(user_id)?
+                .map(|u| (u.display_name, u.email))
+                .unwrap_or_default();
+            let jar = add_session_cookies(&app, jar, &token, &username, &display_name, &email, now);
             let target = post_login_target(&app, user_id, rd.as_str())?;
             Ok((jar, Redirect::to(target.as_str())).into_response())
         }
@@ -1700,12 +1756,12 @@ async fn finish_session(
     )?;
     app.store.audit("login_success", &username, "", "mfa")?;
     let jar = jar.remove(unset_cookie(&app.cfg, TOTP_COOKIE));
-    let jar = jar.add(auth_cookie(
-        &app.cfg,
-        app.cfg.cookie_name(),
-        &crypto::hex(&token),
-        app.cfg.session_ttl(),
-    ));
+    let (display_name, email) = app
+        .store
+        .find_user_by_id(user_id)?
+        .map(|u| (u.display_name, u.email))
+        .unwrap_or_default();
+    let jar = add_session_cookies(&app, jar, &token, &username, &display_name, &email, now);
     let rd = safe_rd(&pending.rd, app.cfg.cookie_domain());
     let target = post_login_target(&app, user_id, &rd)?;
     Ok((jar, Redirect::to(target.as_str())).into_response())
@@ -1928,13 +1984,32 @@ async fn verify(
         return Ok(resp);
     }
 
+    let has_session_cookie = jar.get(app.cfg.cookie_name()).is_some();
     let user = if let Some((u, _token_hash)) = current_session(&app, &jar).await? {
         u
-    } else if let Some(cf_cookie) = jar.get(CF_AUTH_COOKIE).map(|c| c.value())
+    } else if !has_session_cookie
+        && let Some(cf_cookie) = jar.get(CF_AUTH_COOKIE).map(|c| c.value())
         && let Some(claims) = crate::issuer::jwt_verify_claims(&app.store, cf_cookie)
+        && claims.get("type").and_then(|v| v.as_str()) == Some("app")
+        && claims
+            .get("aud")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                let base = app.cfg.base_url();
+                let pol_aud = policy.map(|p| p.effective_aud());
+                arr.iter().any(|a| {
+                    a.as_str().is_some_and(|s| {
+                        s == base || s == app.cfg.public_url || pol_aud.as_deref() == Some(s)
+                    })
+                })
+            })
         && let Some(sub) = claims.get("sub").and_then(|v| v.as_str())
         && let Ok(Some(u)) = app.store.find_user(sub)
         && u.enabled
+        && app
+            .store
+            .user_has_active_session(u.id, now)
+            .unwrap_or(false)
     {
         let groups = app
             .store
@@ -1970,7 +2045,9 @@ async fn verify(
                 user = %user.username,
                 "verify requires re-auth: app session_duration_secs exceeded"
             );
-            return Ok(unauthenticated(&app.cfg, &headers, fwd_host));
+            return Ok(unauthenticated_with_reauth(
+                &app.cfg, &headers, fwd_host, true,
+            ));
         }
         let ctx = crate::config::AccessContext {
             groups: &user.groups,
@@ -2043,6 +2120,49 @@ async fn verify(
     }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
+}
+
+/// Add both the primary session cookie and the Cloudflare Access-compatible
+/// `CF_Authorization` JWT cookie consistently across all login methods.
+pub(crate) fn add_session_cookies(
+    app: &App,
+    jar: CookieJar,
+    token: &[u8],
+    username: &str,
+    display_name: &str,
+    email: &str,
+    now: i64,
+) -> CookieJar {
+    let jar = jar.add(auth_cookie(
+        &app.cfg,
+        app.cfg.cookie_name(),
+        &crypto::hex(token),
+        app.cfg.session_ttl(),
+    ));
+    let groups = app
+        .store
+        .list_groups_for_username(username)
+        .unwrap_or_default();
+    if let Ok(cf_jwt) = sign_access_assertion(
+        app,
+        app.cfg.base_url(),
+        username,
+        display_name,
+        email,
+        &groups,
+        None,
+        None,
+        now,
+    ) {
+        jar.add(auth_cookie(
+            &app.cfg,
+            CF_AUTH_COOKIE,
+            &cf_jwt,
+            app.cfg.session_ttl(),
+        ))
+    } else {
+        jar
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2167,6 +2287,15 @@ fn verify_denied(error: &str) -> Response {
 
 /// Caddy copies this response back to the client: browsers get a redirect to
 fn unauthenticated(cfg: &Config, headers: &HeaderMap, fwd_host: &str) -> Response {
+    unauthenticated_with_reauth(cfg, headers, fwd_host, false)
+}
+
+fn unauthenticated_with_reauth(
+    cfg: &Config,
+    headers: &HeaderMap,
+    fwd_host: &str,
+    reauth: bool,
+) -> Response {
     let method = header_str(headers, &HeaderName::from_static("x-forwarded-method"))
         .or_else(|| header_str(headers, &HeaderName::from_static("x-original-method")))
         .unwrap_or_default();
@@ -2183,7 +2312,9 @@ fn unauthenticated(cfg: &Config, headers: &HeaderMap, fwd_host: &str) -> Respons
     if browser_get && wants_html && !xhr {
         let proto =
             header_str(headers, &HeaderName::from_static("x-forwarded-proto")).unwrap_or("https");
-        let uri = header_str(headers, &HeaderName::from_static("x-forwarded-uri")).unwrap_or("/");
+        let uri = header_str(headers, &HeaderName::from_static("x-forwarded-uri"))
+            .or_else(|| header_str(headers, &HeaderName::from_static("x-original-uri")))
+            .unwrap_or("/");
         let same_host = authority_of(&cfg.public_url)
             .as_deref()
             .and_then(authority_host)
@@ -2194,7 +2325,15 @@ fn unauthenticated(cfg: &Config, headers: &HeaderMap, fwd_host: &str) -> Respons
         } else {
             format!("{proto}://{fwd_host}{uri}")
         };
-        let login = format!("{}/login?rd={}", cfg.base_url(), percent_encode(&rd));
+        let login = if reauth {
+            format!(
+                "{}/login?reauth=1&rd={}",
+                cfg.base_url(),
+                percent_encode(&rd)
+            )
+        } else {
+            format!("{}/login?rd={}", cfg.base_url(), percent_encode(&rd))
+        };
         return Redirect::to(login.as_str()).into_response();
     }
     let mut resp = (StatusCode::UNAUTHORIZED, "{\"error\":\"unauthenticated\"}").into_response();

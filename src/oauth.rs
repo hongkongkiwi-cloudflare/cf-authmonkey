@@ -191,6 +191,7 @@ pub struct UpstreamIdentity {
     pub email: Option<String>,
     pub email_verified: bool,
     pub name: String,
+    pub groups: Vec<String>,
 }
 
 /// Exchange the authorization code and fetch the upstream identity. Blocking.
@@ -232,7 +233,13 @@ pub fn exchange_and_identify(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("token response has no access_token"))?
         .to_string();
-    identify(agent, e, &access_token, &src.kind)
+    identify(
+        agent,
+        e,
+        &access_token,
+        &src.kind,
+        src.groups_claim.as_deref().unwrap_or("groups"),
+    )
 }
 
 fn identify(
@@ -240,6 +247,7 @@ fn identify(
     e: &Endpoints,
     access_token: &str,
     kind: &str,
+    groups_claim: &str,
 ) -> anyhow::Result<UpstreamIdentity> {
     if kind == "github" {
         let user: Value = get_json(
@@ -301,6 +309,7 @@ fn identify(
             email,
             email_verified,
             name,
+            groups: Vec::new(),
         })
     } else {
         let user: Value = get_json(agent, &e.userinfo, access_token, "application/json")?;
@@ -320,6 +329,21 @@ fn identify(
                 Some(Value::String(s)) => s.eq_ignore_ascii_case("true") || s == "1",
                 _ => false,
             };
+        let groups = match user.get(groups_claim) {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Some(Value::String(s)) => s
+                .split([',', ' '])
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok(UpstreamIdentity {
             subject,
             email,
@@ -329,6 +353,7 @@ fn identify(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            groups,
         })
     }
 }
@@ -350,6 +375,25 @@ pub enum Mapped {
     Denied(String),
 }
 
+fn sync_mapped_groups(
+    store: &Store,
+    src: &OAuthSource,
+    username: &str,
+    upstream_groups: &[String],
+) -> anyhow::Result<()> {
+    if src.group_map.is_empty() || upstream_groups.is_empty() {
+        return Ok(());
+    }
+    for ug in upstream_groups {
+        if let Some(local_group) = src.group_map.get(ug)
+            && crate::config::valid_group_name(local_group)
+        {
+            store.add_group(username, local_group)?;
+        }
+    }
+    Ok(())
+}
+
 /// Turn an upstream identity into a local user: linked subject first, then a
 /// matching enabled account by verified e-mail, then (if the source allows)
 /// a fresh auto-provisioned user in the source's default groups.
@@ -362,6 +406,7 @@ pub fn map_identity(
         && let Some(u) = store.find_user_by_id(uid)?
     {
         if u.enabled {
+            sync_mapped_groups(store, src, &u.username, &ident.groups)?;
             return Ok(Mapped::User {
                 user_id: u.id,
                 username: u.username,
@@ -387,6 +432,7 @@ pub fn map_identity(
             .map(|u| u.username)
             .unwrap_or_default();
         store.link_identity(&src.id, &ident.subject, uid, &email)?;
+        sync_mapped_groups(store, src, &username, &ident.groups)?;
         return Ok(Mapped::User {
             user_id: uid,
             username,
@@ -415,6 +461,7 @@ pub fn map_identity(
     for group in src.default_groups.clone().unwrap_or_default() {
         store.add_group(&username, &group)?;
     }
+    sync_mapped_groups(store, src, &username, &ident.groups)?;
     Ok(Mapped::User { user_id, username })
 }
 

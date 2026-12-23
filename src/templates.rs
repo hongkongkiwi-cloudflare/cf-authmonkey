@@ -90,6 +90,16 @@ pub struct AppsTpl<'a> {
     pub apps: &'a [LauncherApp],
 }
 
+#[derive(Template)]
+#[template(path = "device.html")]
+pub struct DeviceTpl<'a> {
+    pub username: &'a str,
+    pub csrf: &'a str,
+    pub user_code: &'a str,
+    pub error: &'a str,
+    pub message: &'a str,
+}
+
 /// "Authorize <app> on your account?" — the MCP/consent screen.
 #[derive(Template)]
 #[template(path = "consent.html")]
@@ -324,7 +334,24 @@ pub struct AdminPolicyView {
     pub require_mfa: bool,
 }
 
-/// /admin — operator pages (users+groups, audit, clients, service tokens, policies).
+/// Admin console row: one Admin REST API token.
+pub struct AdminApiTokenView {
+    pub id: i64,
+    pub name: String,
+    pub scopes: String,
+    pub created_by: String,
+    pub expires: String,
+    pub last_used: String,
+}
+
+/// Admin console row: one JWT signing key.
+pub struct AdminJwtKeyView {
+    pub kid: String,
+    pub status: String,
+    pub created: String,
+}
+
+/// /admin — operator pages (users+groups, audit, clients, service tokens, API tokens, JWT keys, policies).
 #[derive(Template)]
 #[template(path = "admin.html")]
 pub struct AdminTpl<'a> {
@@ -333,6 +360,8 @@ pub struct AdminTpl<'a> {
     pub audit: &'a [AdminAuditView<'a>],
     pub clients: &'a [AdminClientView<'a>],
     pub service_tokens: &'a [AdminServiceTokenView],
+    pub api_tokens: &'a [AdminApiTokenView],
+    pub jwt_keys: &'a [AdminJwtKeyView],
     pub policies: &'a [AdminPolicyView],
     pub db_backend: &'a str,
     pub cache_backend: &'a str,

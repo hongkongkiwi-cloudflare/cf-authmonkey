@@ -13,6 +13,7 @@ pub fn run(argv: &[String]) -> Result<i32> {
         Some("serve") => cmd_serve(&argv[1..]),
         Some("backup") => cmd_backup(&argv[1..]),
         Some("check") => cmd_check(&argv[1..]),
+        Some("healthcheck") => cmd_healthcheck(&argv[1..]),
         Some("key") => cmd_key(&argv[1..]),
         Some("token") => cmd_token(&argv[1..]),
         Some("user") => cmd_user(&argv[1..]),
@@ -168,6 +169,24 @@ fn cmd_serve(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn cmd_healthcheck(args: &[String]) -> Result<i32> {
+    let url = flag(args, "--url").unwrap_or_else(|| "http://127.0.0.1:7272/healthz".into());
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(3))
+        .build();
+    match agent.get(&url).call() {
+        Ok(resp) if resp.status() == 200 => Ok(0),
+        Ok(resp) => {
+            eprintln!("healthcheck failed: HTTP {}", resp.status());
+            Ok(1)
+        }
+        Err(e) => {
+            eprintln!("healthcheck failed: {e}");
+            Ok(1)
+        }
+    }
+}
+
 fn cmd_backup(args: &[String]) -> Result<i32> {
     let Some(dest) = positionals(args, &["--config"]).into_iter().next() else {
         bail!("usage: authmonkey backup <DEST.db> [--config PATH]");
@@ -224,15 +243,20 @@ fn cmd_token(args: &[String]) -> Result<i32> {
                 );
             };
             let scopes = flag(args, "--scopes").unwrap_or_else(|| "read".into());
-            for s in scopes.split([',', ' ']).filter(|s| !s.is_empty()) {
-                if s != "admin" && s != "read" {
+            let parsed_scopes: Vec<&str> =
+                scopes.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+            if parsed_scopes.is_empty() {
+                bail!("--scopes must contain at least one scope (admin or read)");
+            }
+            for s in &parsed_scopes {
+                if *s != "admin" && *s != "read" {
                     bail!("unknown scope: {s} (use admin or read)");
                 }
             }
             let expires_at = flag(args, "--expires-days")
                 .and_then(|v| v.parse::<i64>().ok())
                 .filter(|d| *d > 0)
-                .map(|d| crate::now() + d * 86400)
+                .map(|d| crate::now().saturating_add(d.saturating_mul(86400)))
                 .unwrap_or(0);
             let (id, raw) = store.create_api_token(&name, &scopes, "cli", expires_at)?;
             store.audit("cli_token_created", "cli", "", &name)?;

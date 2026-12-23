@@ -496,6 +496,19 @@ pub async fn totp_disable(
             "Missing or invalid CSRF token.".into(),
         ));
     }
+    if app.cfg.mfa_required()
+        && app
+            .store
+            .list_webauthn_credentials(user.id)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        return Ok(message_page(
+            StatusCode::BAD_REQUEST,
+            "Two-factor",
+            "MFA is required by policy; register a passkey before disabling TOTP.".into(),
+        ));
+    }
     app.store.set_totp_enabled(&user.username, false)?;
     app.store.audit("totp_disabled", &user.username, "", "")?;
     Ok(Redirect::to("/account/totp").into_response())
@@ -867,6 +880,20 @@ pub async fn magic_post(
         ));
     }
     let rd = safe_rd(f.rd.as_deref().unwrap_or(""), app.cfg.cookie_domain());
+    // Only send magic link emails for existing enabled accounts to prevent
+    // unauthenticated email relay / spam, while returning the same generic response.
+    let existing_enabled = app
+        .store
+        .user_id_by_email(&email)?
+        .and_then(|id| app.store.find_user_by_id(id).ok().flatten())
+        .is_some_and(|u| u.enabled);
+    if !existing_enabled {
+        return Ok(message_page(
+            StatusCode::OK,
+            "Check your inbox",
+            format!("If {email} has an account, a one-time sign-in link is on its way."),
+        ));
+    }
     if app.store.count_magic_links(&email, now - 3600)? >= MAGIC_PER_HOUR {
         return Ok(message_page(
             StatusCode::TOO_MANY_REQUESTS,
@@ -961,12 +988,15 @@ pub async fn magic_redeem(
     )?;
     app.store.set_email_verified(&user.username, true)?;
     app.store.audit("magic_login", &user.username, "", "")?;
-    let jar = jar.add(auth_cookie(
-        &app.cfg,
-        app.cfg.cookie_name(),
-        &crypto::hex(&token),
-        app.cfg.session_ttl(),
-    ));
+    let jar = crate::web::add_session_cookies(
+        &app,
+        jar,
+        &token,
+        &user.username,
+        &user.display_name,
+        &user.email,
+        now,
+    );
     let rd = safe_rd(&rd, app.cfg.cookie_domain());
     let target = crate::web::post_login_target(&app, user_id, &rd)?;
     Ok((jar, Redirect::to(target.as_str()).into_response()).into_response())
@@ -1162,6 +1192,7 @@ pub async fn otp_request(
 pub async fn otp_verify(
     State(app): State<Arc<App>>,
     jar: CookieJar,
+    headers: axum::http::HeaderMap,
     Form(f): Form<OtpVerifyForm>,
 ) -> Result<Response, AppError> {
     let cookie_csrf = jar
@@ -1242,15 +1273,27 @@ pub async fn otp_verify(
     app.store.purge_expired_sessions(now)?;
     let session = crypto::random_token()?;
     let session_hash = crypto::token_hash(&session).to_vec();
-    app.store
-        .create_session(user_id, &session_hash, now, app.cfg.session_ttl_secs as i64)?;
+    let (ip, ua) = crate::web::client_meta(&headers);
+    app.store.create_session_full(
+        user_id,
+        &session_hash,
+        now,
+        app.cfg.session_ttl_secs as i64,
+        "",
+        &ip,
+        &ua,
+    )?;
+    app.store.set_email_verified(&user.username, true)?;
     app.store.audit("login_otp", &user.username, "", "")?;
-    let jar = jar.add(auth_cookie(
-        &app.cfg,
-        app.cfg.cookie_name(),
-        &crypto::hex(&session),
-        app.cfg.session_ttl(),
-    ));
+    let jar = crate::web::add_session_cookies(
+        &app,
+        jar,
+        &session,
+        &user.username,
+        &user.display_name,
+        &user.email,
+        now,
+    );
     let rd = if rd_given.is_empty() {
         rd
     } else {
@@ -1544,6 +1587,13 @@ pub async fn account_delete_post(
         Ok(v) => v,
         Err(resp) => return Ok(resp),
     };
+    if jar.get(crate::web::IMPERSONATOR_COOKIE).is_some() {
+        return Ok(message_page(
+            StatusCode::FORBIDDEN,
+            "Delete account",
+            "Account deletion is disabled while impersonating another user.".into(),
+        ));
+    }
     if !check_csrf(&app, &token_hash, f.csrf.as_deref()).await? {
         return Ok(message_page(
             StatusCode::BAD_REQUEST,
@@ -1813,6 +1863,15 @@ pub async fn invite_post(
             "The server is busy right now. Wait a moment and try again.".into(),
         ));
     };
+    // Consume the invitation BEFORE creating the user so concurrent requests
+    // cannot race or leave an orphan user.
+    if app.store.consume_invitation(&hash, now)?.is_none() {
+        return Ok(message_page(
+            StatusCode::UNAUTHORIZED,
+            "Invitation",
+            "This invitation was just used.".into(),
+        ));
+    }
     let user_id = match app.store.create_user(&username, &pw_hash, &display, &email) {
         Ok(id) => id,
         Err(crate::store::StoreError::UsernameTaken) => {
@@ -1847,13 +1906,6 @@ pub async fn invite_post(
         app.store.add_group(&username, g)?;
     }
     app.store.set_email_verified(&username, true)?;
-    if app.store.consume_invitation(&hash, now)?.is_none() {
-        return Ok(message_page(
-            StatusCode::UNAUTHORIZED,
-            "Invitation",
-            "This invitation was just used.".into(),
-        ));
-    }
     app.store
         .audit("invitation_accepted", &username, "", &email)?;
     let raw = crypto::random_token()?;
@@ -1867,12 +1919,7 @@ pub async fn invite_post(
         &ip,
         &ua,
     )?;
-    let jar = jar.add(auth_cookie(
-        &app.cfg,
-        app.cfg.cookie_name(),
-        &crypto::hex(&raw),
-        app.cfg.session_ttl(),
-    ));
+    let jar = crate::web::add_session_cookies(&app, jar, &raw, &username, &display, &email, now);
     Ok((jar, Redirect::to("/account").into_response()).into_response())
 }
 

@@ -39,21 +39,22 @@ pub fn client_ip(headers: &HeaderMap, sec: &SecurityConfig) -> String {
 /// Extract the ISO 3166-1 alpha-2 country code from request headers.
 /// Honors `CF-IPCountry` (Cloudflare) when `trust_cf_headers` is enabled, then
 /// `X-Country-Code` / `X-Geo-Country` (nginx/HAProxy/Caddy GeoIP modules).
-/// Ignores Cloudflare's sentinel values `XX` (unknown) and `T1` (Tor) when empty-checking
-/// is desired, though callers receive the uppercased 2-letter code as-is so `T1` can be
+/// Maps Cloudflare's `XX` (unknown) to empty while preserving `T1` (Tor) so it can be
 /// explicitly denied or allowed in `country_denylist` / `country_allowlist`.
 pub fn client_country(headers: &HeaderMap, sec: &SecurityConfig) -> String {
-    if sec.trust_cf_headers()
+    let raw = if sec.trust_cf_headers()
         && let Some(cc) = header_str(headers, "cf-ipcountry")
     {
-        return cc.to_ascii_uppercase();
-    }
-    if let Some(cc) =
+        cc
+    } else if let Some(cc) =
         header_str(headers, "x-country-code").or_else(|| header_str(headers, "x-geo-country"))
     {
-        return cc.to_ascii_uppercase();
-    }
-    String::new()
+        cc
+    } else {
+        return String::new();
+    };
+    let cc = raw.to_ascii_uppercase();
+    if cc == "XX" { String::new() } else { cc }
 }
 
 /// Extract verified mTLS client certificate Common Name (CN) when present.

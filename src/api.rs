@@ -754,11 +754,7 @@ pub struct WebhookCreateRequest {
 }
 
 fn validate_webhook_url(url: &str) -> Result<(), String> {
-    if url.starts_with("https://") || crate::config::is_loopback_uri(url) {
-        Ok(())
-    } else {
-        Err("webhook url must be https (or loopback http)".into())
-    }
+    crate::webhooks::is_safe_webhook_url(url)
 }
 
 pub async fn list_webhooks(
@@ -878,10 +874,15 @@ pub async fn test_webhook(
             "no such webhook",
         ));
     };
-    let http = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(5))
-        .build();
-    let (status, err) = crate::webhooks::send_test(&hook, &http);
+    let (status, err) = tokio::task::spawn_blocking(move || {
+        let http = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirects(0)
+            .build();
+        crate::webhooks::send_test(&hook, &http)
+    })
+    .await
+    .map_err(|e| AppError::from(anyhow::anyhow!("webhook test task failed: {e}")))?;
     Ok(ok_json(
         StatusCode::OK,
         json!({"status_code": status, "error": err}),
@@ -1055,11 +1056,11 @@ pub async fn create_service_token(
     let expires_at = body
         .expires_in_days
         .filter(|d| *d > 0)
-        .map(|d| crate::now() + d * 86400)
+        .map(|d| crate::now().saturating_add(d.saturating_mul(86400)))
         .unwrap_or(0);
     let client_id = format!(
-        "{}.access",
-        crate::crypto::hex(&crate::crypto::random_token()?[..16])
+        "amst_{}",
+        crate::crypto::hex(&crate::crypto::random_token()?[..12])
     );
     let client_secret = crate::crypto::hex(&crate::crypto::random_token()?);
     let secret_hash = crate::crypto::hex(&crate::crypto::token_hash(client_secret.as_bytes()));
@@ -1125,7 +1126,7 @@ pub async fn openapi() -> Response {
         },
         "security": [{"bearerAuth": []}],
         "paths": {
-            "/openapi.json": {"get": {"summary": "OpenAPI spec"}},
+            "/openapi.json": {"get": {"summary": "OpenAPI spec", "security": []}},
             "/users": {"get": {"summary": "List users"}, "post": {"summary": "Create user"}},
             "/users/{username}": {"get": {"summary": "Get user"}, "patch": {"summary": "Update user"}, "delete": {"summary": "Delete user"}},
             "/users/{username}/password": {"post": {"summary": "Reset password"}},

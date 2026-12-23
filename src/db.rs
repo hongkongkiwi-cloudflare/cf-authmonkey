@@ -1096,9 +1096,23 @@ pub fn open_d1(
 ) -> Result<Connection> {
     let conn = Connection::open_d1(account_id, database_id, api_token, api_base)
         .map_err(|e| anyhow::anyhow!(e))?;
-    conn.execute_batch(D1_SCHEMA)
-        .map_err(|e| anyhow::anyhow!(e))
-        .context("apply Cloudflare D1 schema")?;
+    // Fast-path: skip ~40 DDL HTTP calls on warm D1 databases that already have v11 schema.
+    let current_ver: Option<String> = conn
+        .query_row(
+            "SELECT v FROM config_kv WHERE k = ?1",
+            crate::params!["d1_schema_version"],
+            |r| r.get(0),
+        )
+        .ok();
+    if current_ver.as_deref() != Some("11") {
+        conn.execute_batch(D1_SCHEMA)
+            .map_err(|e| anyhow::anyhow!(e))
+            .context("apply Cloudflare D1 schema")?;
+        let _ = conn.execute(
+            "INSERT INTO config_kv (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+            crate::params!["d1_schema_version", "11"],
+        );
+    }
     Ok(conn)
 }
 

@@ -215,6 +215,63 @@
     </tbody>
   </table>
   </div>
+  <h3 style="margin-top:1.25rem">Admin API tokens</h3>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Name</th><th>Scopes</th><th>Created by</th><th>Expires</th><th>Last used</th><th>Actions</th></tr></thead>
+    <tbody>
+    {% for t in api_tokens %}
+    <tr>
+      <td>{{ t.name }}</td>
+      <td><code>{{ t.scopes }}</code></td>
+      <td>{{ t.created_by }}</td>
+      <td>{{ t.expires }}</td>
+      <td>{{ t.last_used }}</td>
+      <td>
+        <form method="post" action="/admin/api-tokens/delete" class="inline" data-confirm="Revoke API token {{ t.name }}?">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="id" value="{{ t.id }}">
+          <button type="submit" class="small danger">Revoke</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+    {% if api_tokens.is_empty() %}
+    <tr><td colspan="6" class="empty">No Admin API tokens issued.</td></tr>
+    {% endif %}
+    </tbody>
+  </table>
+  </div>
+  <form method="post" action="/admin/api-tokens/create" class="toolbar" style="margin-top:0.75rem">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="text" name="name" placeholder="API token name" maxlength="80" required>
+    <select name="scopes">
+      <option value="read">read</option>
+      <option value="admin">admin</option>
+      <option value="read,admin">read,admin</option>
+    </select>
+    <input type="number" name="ttl_days" placeholder="TTL days (0 = never)" min="0" max="3650" value="90">
+    <button type="submit" class="small">Create API token</button>
+  </form>
+  <h3 style="margin-top:1.25rem">JWT signing keys (JWKS)</h3>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Key ID (kid)</th><th>Status</th><th>Created</th></tr></thead>
+    <tbody>
+    {% for k in jwt_keys %}
+    <tr>
+      <td><code>{{ k.kid }}</code></td>
+      <td>{% if k.status == "active" %}<span class="badge badge-ok">active</span>{% else %}<span class="badge badge-muted">retired</span>{% endif %}</td>
+      <td>{{ k.created }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <form method="post" action="/admin/keys/rotate" class="toolbar" style="margin-top:0.75rem" data-confirm="Rotate the active JWT signing key? Existing tokens remain valid during the 7-day grace period.">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit" class="small">Rotate JWT signing key</button>
+  </form>
 </section>
 
 <section class="card" id="audit">
